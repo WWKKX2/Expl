@@ -66,9 +66,13 @@
 - [x] `cargo install tauri-cli --version "^2" --locked` → **tauri-cli 2.13.1**（`cargo tauri --version` 正常；release 编译耗时 16m35s）。
 - [x] `git init`（分支 main）+ 基线提交：`3bd7e15 web version baseline`（50 个文件，新增 `.gitignore` 忽略 `node_modules/`、`target/`、`src-tauri/target/`）。
   - 仓库仅在本机/云主机的项目目录内本地提交，未配置 remote；commit 身份为仓库本地配置 `Virshow <WWKKX2@users.noreply.github.com>`（全局 git 身份仍未设置）。
+- ⚠️ **系统层不持久（09:22 实测）**：容器重启后 `/usr /etc /var` 被回滚到镜像基线——apt 源回到 archive.ubuntu.com、上一步装的全部 `-dev` 包消失；`/home/user`（~/.cargo、~/.rustup、项目）、`/tmp` 保留。已重新切源 + 重装同一组系统库并验证通过（pkg-config gtk+-3.0 3.24.33 / webkit2gtk-4.1 2.50.4）。
+- [x] 幂等恢复脚本 `scripts/cloud-setup.sh`：切 apt 源 → 装 Tauri 系统库 → 装 rustup/stable/rustfmt/clippy → `cargo install tauri-cli ^2`。**云主机重启后先跑 `bash scripts/cloud-setup.sh` 再构建**（已装部分会跳过）。
 
-## 6. 仍待确认 / 未做的事项
+## 6. 状态更新（2026-12-19 10:00）
 
-- [ ] **Windows 专属验证（Phase 0 的 MSVC + WebView2 + Win10/11 无边框透明窗口）无法在 Linux 云主机完成**，需要另找 Windows 环境，或调整计划为「先做跨平台部分（前端 + finder-core）在 Linux 开发，Windows 壳另行验证」。
-- [ ] `src-tauri/` 尚未创建（Phase 0 未开始）。
-- [ ] 云主机资源偏紧（2 vCPU / 3.9 GB / 剩余约 8.5–9.4 GB 磁盘），后续 `src-tauri/target/` 增长需留意，必要时 `cargo clean`。
+- [x] `src-tauri/` 最小工程已创建，`cargo build`（dev）与 `cargo tauri build --debug --no-bundle`（prod）均编译通过；见 `docs/phase0-report.md`。
+- [x] Linux 侧 Phase 0 验收（窗口壳 / 视觉 / 拖动 / 缩放 / 最小化 / 最大化还原 / 关闭 / 交通灯 / drag-region）已在 Xvfb 实测通过。
+- [ ] **Windows 专属验证（Phase 0 的 MSVC + WebView2 + Win10/11 无边框透明窗口、DWM 圆角阴影、Mica/Acrylic、Win10/11 差异）仍需 Windows 环境复验**，Linux 云主机无法覆盖。
+- [ ] Phase 1（Rust API 迁移）未开始；当前生产模式内嵌构建可起窗但 `/api/*` 无后端，页面停在初始化空壳。
+- [ ] 云主机资源：`src-tauri/target` 约 3.0 GB，磁盘剩余约 9.4 GB，后续留意 `cargo clean`。

@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/core", "crates/platform", "crates/app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package]
+name = "expl"
+description = "A macOS Finder-style local file manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "expl"
+path = "src/main.rs"
+
+[dependencies]
+finder-app = { path = "crates/app" }
+# 根包直接依赖 tauri，供 `cargo tauri build/dev` 注入 `--features tauri/custom-protocol` 使用（不直接调用其 API）
+tauri.workspace = true

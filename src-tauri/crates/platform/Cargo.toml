@@ -1,0 +1,9 @@
+[package]
+name = "finder-platform"
+description = "Platform-specific implementation (known folders, disks, trash, shell, DWM, watcher)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+finder-core = { path = "../core" }

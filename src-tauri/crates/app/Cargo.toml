@@ -1,0 +1,20 @@
+[package]
+name = "finder-app"
+description = "Tauri shell, commands, state, events and window control for Expl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "finder_app"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+finder-core = { path = "../core" }
+finder-platform = { path = "../platform" }
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true

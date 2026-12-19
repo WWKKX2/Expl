@@ -262,6 +262,14 @@ const els = {
   toastRoot: $('#toastRoot'),
 };
 
+/* Tauri 桌面壳运行时（withGlobalTauri: true）：存在时交通灯/缩放走原生窗口 API，浏览器里保持原有仿真行为 */
+const tauriWindow = (() => {
+  try {
+    const t = window.__TAURI__;
+    return t && t.window && typeof t.window.getCurrentWindow === 'function' ? t.window.getCurrentWindow() : null;
+  } catch { return null; }
+})();
+
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -1864,6 +1872,7 @@ function togglePathbar() {
   syncSettingsUI();
 }
 function toggleZoom() {
+  if (tauriWindow) { tauriWindow.toggleMaximize(); return; }
   state.zoomed = !state.zoomed;
   els.win.classList.toggle('is-zoomed', state.zoomed);
 }
@@ -3313,11 +3322,21 @@ function initWindowControls() {
     const b = e.target.closest('[data-tl]');
     if (!b) return;
     const act = b.dataset.tl;
+    if (tauriWindow) {
+      // 桌面壳：直接控制原生窗口（关闭 / 最小化 / 缩放）
+      if (act === 'close') tauriWindow.close();
+      else if (act === 'min') tauriWindow.minimize();
+      else if (act === 'zoom') tauriWindow.toggleMaximize();
+      return;
+    }
     if (act === 'close') setWindowState('closed');
     else if (act === 'min') { if (state.windowState === 'normal') setWindowState('minimized'); else restoreWindow(); }
     else if (act === 'zoom') toggleZoom();
   });
   els.toolbar.addEventListener('dblclick', (e) => {
+    // 桌面壳：双击最大化/还原由 Tauri 对 data-tauri-drag-region 的内置脚本处理
+    // （mousedown detail===2 → internal_toggle_maximize），这里不能再切一次，否则会切回原状。
+    if (tauriWindow) return;
     if (e.target.closest('button, input, .search-box, .view-switch, .tb-title')) return;
     toggleZoom();
   });
