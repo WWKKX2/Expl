@@ -719,6 +719,114 @@ html[data-theme="dark"] .col-item.ancestor { background: rgba(255, 255, 255, 0.1
   to { opacity: 0; transform: translateY(8px) scale(0.96); }
 }
 
+/* ------------------------------------------------ desktop job panel (Phase 3) */
+
+#jobPanel {
+  position: absolute;
+  right: 22px;
+  bottom: 126px;
+  z-index: 658;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(360px, 80vw);
+  pointer-events: none;
+}
+.job-card {
+  pointer-events: auto;
+  background: var(--toast-bg);
+  -webkit-backdrop-filter: blur(34px) saturate(160%);
+  backdrop-filter: blur(34px) saturate(160%);
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 12px 14px 11px;
+  color: #ffffff;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.2);
+  animation: toastIn 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.12);
+  font-size: 12.5px;
+}
+.job-card.out { animation: toastOut 0.18s ease-in forwards; }
+.job-head { display: flex; align-items: center; gap: 8px; }
+.job-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-cancel {
+  flex: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px 4px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: default;
+  transition: background 0.1s;
+}
+.job-cancel:hover { background: rgba(255, 255, 255, 0.3); }
+.job-cancel:disabled { opacity: 0.55; }
+.job-bar { height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.2); margin: 9px 0 7px; overflow: hidden; }
+.job-fill { height: 100%; width: 0%; border-radius: inherit; background: #ffffff; transition: width 0.12s linear; }
+.job-fill.indeterminate { width: 30%; animation: jobSlide 1.1s ease-in-out infinite; }
+@keyframes jobSlide { from { margin-left: -30%; } to { margin-left: 100%; } }
+.job-meta { display: flex; justify-content: space-between; gap: 10px; opacity: 0.88; font-variant-numeric: tabular-nums; min-height: 1.1em; }
+.job-current { margin-top: 3px; opacity: 0.72; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 1em; }
+
+/* ------------------------------------------------ virtual scrolling (Phase 3) */
+
+.icon-v-space { position: relative; width: 100%; }
+.icon-grid.v-win {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 0;
+  padding: 0 16px;
+}
+.icon-grid.v-win .icon-item { height: 120px; padding-bottom: 0; overflow: hidden; contain: layout paint; }
+.icon-grid.v-win .icon-label { max-height: 37px; overflow: hidden; }
+/* 大目录窗口化时去掉逐图标 drop-shadow（软件光栅/低端 GPU 上每帧重绘 10k 级滤镜代价高） */
+.icon-grid.v-win .icon-thumb .file-icon { filter: none; }
+/* 窗口重排会改变上方占位高度：禁用滚动锚定，避免浏览器把 scrollTop 往回“校正” */
+.view-icon, .list-body, .col-column, .gallery-strip { overflow-anchor: none; }
+.lv-pad, .cv-pad { flex: none; }
+.lv-rows { display: block; }
+.col-column[data-vcol="1"] .cv-rows { display: block; flex: none; }
+/* 画廊大目录：用 inline-block 占位撑开 scrollWidth（WebKit 的 flex 布局对超大占位项会漏算滚动宽度） */
+.gallery-strip.v-win-strip { display: block; white-space: nowrap; line-height: 96px; }
+.gallery-strip.v-win-strip .gv-pad { display: inline-block; width: 0; height: 1px; vertical-align: middle; }
+.gallery-strip.v-win-strip .gv-items { display: inline-flex; vertical-align: middle; align-items: center; height: 96px; }
+.gallery-strip.v-win-strip .strip-item { margin-right: 7px; }
+
+/* ------------------------------------------------------- activity log dialog */
+
+.log-dialog { width: min(560px, 84vw); max-width: 560px; padding: 18px 18px 14px; }
+.log-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 0 4px 10px; }
+.log-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.log-sub { font-size: 12px; opacity: 0.6; }
+.log-list {
+  max-height: min(46vh, 420px);
+  overflow: auto;
+  border-radius: 9px;
+  background: rgba(127, 127, 127, 0.12);
+  padding: 4px;
+  font-size: 12.5px;
+}
+.log-row { display: flex; align-items: baseline; gap: 10px; padding: 6px 8px; border-radius: 6px; }
+.log-row + .log-row { border-top: 0.5px solid rgba(127, 127, 127, 0.22); }
+.log-time { flex: none; font-variant-numeric: tabular-nums; opacity: 0.6; font-size: 11.5px; }
+.log-kind {
+  flex: none;
+  min-width: 74px;
+  padding: 1px 7px 2px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.2);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: capitalize;
+  text-align: center;
+}
+.log-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-empty { padding: 22px 10px; text-align: center; opacity: 0.6; }
+.log-dialog .mac-dialog-actions { padding-top: 12px; }
+
 /* ------------------------------------------------- list-view responsive */
 
 @media (max-width: 1060px) {

@@ -1,20 +1,21 @@
 # 项目状态与交接文档（STATUS）
 
-> 更新时间：2026-12-19 11:50 GMT+8
-> 当前阶段：**Phase 0 ✅ / Phase 1 ✅ / Phase 2 🟡（可测项全部在云主机 Linux 实测通过：notify 文件监听 + 自动刷新、应用内拖拽、16+4 单测；Windows 专属实现已写完并通过 `cargo check --target x86_64-pc-windows-msvc` 交叉类型检查，运行时行为待 Windows 真机复验）。下一步：Windows 真机复验回填 → Phase 3 内核增强。**
-> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`、`docs/phase2-report.md`（含实测截图 `docs/screenshots/phase1-*.png`、`phase2-*.png`）。
+> 更新时间：2026-12-19 12:40 GMT+8
+> 当前阶段：**Phase 0 ✅ / Phase 1 ✅ / Phase 2 🟡（可测项全部在云主机 Linux 实测通过；Windows 专属实现已写完并通过 `cargo check --target x86_64-pc-windows-msvc` 交叉类型检查，运行时行为待 Windows 真机复验）/ Phase 3 ✅（Linux 云主机实测通过：后台任务队列 + 取消、操作日志与重命名撤销、四视图虚拟滚动；探针 A1–E11 全 PASS + GUI 实测，Windows 真机待验）。下一步：Phase 4 打包发布 + Windows 真机复验回填。**
+> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`、`docs/phase2-report.md`、`docs/phase3-report.md`（含实测截图 `docs/screenshots/phase1-*.png`、`phase2-*.png`、`phase3-*.png`）。
 > 本文档用于把项目迁移到云电脑继续构建与开发，内容自包含；代码事实以当前工作区为准。
 
 ---
 
-## 0. 进度快照（2026-12-19 11:00）
+## 0. 进度快照（2026-12-19 12:40）
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
 | Phase 0 窗口壳 | ✅ Linux 实测（Windows 真机待验） | 无边框/透明窗口、拖动、双击最大化、绿钮最大化/还原、黄钮最小化、红钮关闭、最小尺寸 860x560；见 `docs/phase0-report.md` |
 | Phase 1 Rust API 迁移 | ✅ Linux 实测（Windows 真机待验） | `server.js` 全部 `/api/*` → 20 个 Tauri 命令 + `asset://` 协议；`public/js/app.js` 的 `api()` 在桌面壳下走 `invoke`、Node 版走原 `fetch`；见 `docs/phase1-report.md` |
 | Phase 2 Windows 集成 | 🟡 Linux 可测项 ✅ / 交叉类型检查 ✅（Windows 运行时待真机） | ① `crates/platform/src/win.rs`（windows-sys 0.61：`SHGetKnownFolderPath` 特殊文件夹、`GetLogicalDrives`/`GetDriveTypeW`/`GetVolumeInformationW`/`GetDiskFreeSpaceExW` 卷标容量、`explorer.exe /select,`）② `crates/app/src/watch.rs` + `api_watch` + `notify 9`（非递归单目录、180 ms 去抖 → `finder-fs-changed`）③ `app.js`：`syncWatcher()`/`autoRefreshFromWatch()`/`tauriEvent.listen` 自动刷新 ④ `tauri.conf.json` `dragDropEnabled:false` 保住 Windows HTML5 拖拽 ⑤ 从资源管理器拖入（增强）与 Shell 图标（可选）未做；见 `docs/phase2-report.md` §7 真机复验清单 |
-| Phase 3 内核增强 / Phase 4 打包 | ⏳ 未开始 | 见 §6.2 |
+| Phase 3 内核增强 | ✅ Linux 实测（Windows 真机待验） | ① `crates/core/src/tasks.rs`：`CancelToken`/`ProgressSnapshot`/`Tracker`，256 KB 分块受控复制（逐块查取消、取消清半成品）、跨卷移动退化为受控复制、受控删除/清空；`paste_job`/`trash_job`/`delete_from_trash_job`/`empty_trash_job` ② `crates/core/src/journal.rs`：`FINDER_DATA_DIR/ops.json`（≤300 条、tmp+rename 原子写、损坏按空） ③ `crates/app/src/jobs.rs`：`JobManager` 后台任务队列（工作线程持全局 `mutation` 锁、`finder-job` 事件 80 ms 节流、终态写日志） ④ `lib.rs` 新命令 `api_job_start/api_job_get/api_job_cancel/api_job_list/api_journal`，同步命令写日志 ⑤ 前端：`#jobPanel` 任务卡（进度/取消/Cancelling…/部分结果 Toast）、重命名 Undo、View → Activity Log… 对话框 ⑥ 四视图虚拟滚动（`VIRTUAL_MIN=300`、`V_OVERSCAN=8`；10 000 项首屏渲染 图标 4383→3 ms、列表 16892→67 ms，DOM 10000+→140/34）；探针 `phase3-probe-pass.png` + GUI 截图 `phase3-job-*.png`/`phase3-rename-undo.png`/`phase3-activity-log.png`；**暂停、目录列表 generation/渐进更新、可选 `indexd` 未做**；见 `docs/phase3-report.md` |
+| Phase 4 打包发布 | ⏳ 未开始 | 见 §6.2 |
 
 **现在怎么构建 / 运行（云主机）**
 
@@ -22,7 +23,7 @@
 bash scripts/cloud-setup.sh                       # 云主机重启后先跑（系统层会回滚），幂等
 export PATH="$HOME/.cargo/bin:$PATH"; export CARGO_BUILD_JOBS=2
 cd src-tauri
-cargo test -p finder-core -p finder-platform      # 16 + 4 单测
+cargo test -p finder-core -p finder-platform      # 23 + 4 单测
 cargo check -p finder-app --target x86_64-pc-windows-msvc   # Windows 交叉类型检查（需 llvm-rc：apt 包 llvm，cloud-setup.sh 步骤 2b）
 cargo build                                       # dev 模式：加载 devUrl http://127.0.0.1:4173（需另起 node server.js）
 cargo tauri build --debug --no-bundle             # 生产模式：内嵌 ../public，产物 target/debug/expl，增量约 1 分钟
@@ -37,7 +38,12 @@ DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
 - 本目录现为 Git 仓库（`core.filemode=false`），提交历史：`3bd7e15`（Web 基线）→ `392cf3d`（环境检查）→ `5054de1`（Phase 0）→ Phase 1（见 `git log`）。
 - 文件监听（Phase 2）：`refresh()` 成功分支 `syncWatcher(state.cwd)` → `invoke('api_watch', {path})`（`tauriApi` 也有 `POST /api/watch` 映射）；Rust 侧 `AppState.watcher: Arc<Mutex<Option<WatchHandle>>>`，`watch_dir()` 用 `notify::recommended_watcher` 监听单个目录（非递归），跳过 `Access` 事件，180 ms 静默期后 `app.emit("finder-fs-changed", {"path": dir})`；前端 `tauriEvent.listen` → `autoRefreshFromWatch()`（守卫：`autoRefreshBusy`/隐藏/搜索/行内改名/拖拽/模态/路径匹配）→ `refresh({keepSelection:true, silent:true})` 并恢复滚动。进入废纸篓或标签视图时 `syncWatcher(null)` 停绑。
 - Windows 平台（Phase 2）：`platform/src/win.rs` 仅 `cfg(windows)` 编译；`list_drives()`/`folder_candidates()`/`disk_usage()` 按 `cfg(windows)` 分支；`tauri.conf.json` `app.windows[0].dragDropEnabled = false`（否则 Windows WebView2 接管拖放、应用内 HTML5 DnD 会失效）。
-- 已知限制：Windows 运行时未验证（仅 msvc 类型检查）；从资源管理器拖入未做；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）。
+- 后台任务 / 日志 / 虚拟滚动（Phase 3）：
+  - 数据：`FINDER_DATA_DIR/ops.json`（`journal::append` 新→旧，最多 300 条；`kind` ∈ `mkdir/rename/duplicate/copy/move/move-back/trash/restore/delete/empty-trash/tags`）。
+  - Tauri 命令：`api_job_start(kind, payload) -> {id}`、`api_job_get(id) -> JobInfo`、`api_job_cancel(id)`、`api_job_list()`、`api_journal() -> JournalEntry[]`；`JobManager` 在 `AppState.jobs`，工作线程全程持 `AppState.mutation` 锁，每 80 ms 至多发一次 `finder-job` 事件，终态写 `ops.json` 并推送最终 `JobInfo{state: running|done|cancelled|failed, result?, error?}`。
+  - 前端（`app.js`，现 4 729 行）：`runJob(kind, payload)` 先 `tauriEvent.listen('finder-job')` 再 `POST /api/jobs/start`，400 ms 轮询 `/api/job?id=` 兜底；`pasteInto/movePathsTo/trashItems/deleteTrashItems/emptyTrash` 在 `tauriCore` 下走 `runJob`，取消/部分结果有专门 Toast（`Copying was cancelled.`、`Moving stopped — …`、`Deleting was cancelled — N items deleted.`）；`updateJobCard` 渲染 `#jobPanel` 的 `.job-card`（`.job-cancel` → `POST /api/jobs/cancel`，`.job-fill` 可 indeterminate）；`undoRename(fromName, currentPath)` 用于行内/对话框重命名后的 `Renamed to “x”` + Undo Toast；`openActivityLog()` → `.mac-dialog.log-dialog`，View 菜单末尾 `Activity Log…`。
+  - 虚拟滚动（`app.js` 常量 `VIRTUAL_MIN=300`、`V_OVERSCAN=8`、`LIST_ROW_H=26`、`COL_ROW_H=26`、`GALLERY_ITEM_W=89`）：图标（`.icon-v-space` + 绝对定位 `.icon-grid.v-win`，探针实测列数/行高）、列表（`.lv-top/.lv-rows/.lv-bot`）、分栏（逐列 `.cv-top/.cv-rows/.cv-bot`，`data-vcol="1"`）、画廊（`.gv-left/.gv-items/.gv-right`，`inline-block` 占位解决 WebKit flex 漏算）；`initVirtual()`/`syncVirtual(force)`/`onVirtualScroll`（capture 监听 + rAF 合并）/`virtualRevealPath`；滞回避免逐帧重建；`overflow-anchor: none` 禁滚动锚定；窗口 resize 140 ms 防抖重排图标网格。
+- 已知限制：Windows 运行时未验证（仅 msvc 类型检查）；从资源管理器拖入未做；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）；Phase 3 任务线程持全局 `mutation` 锁（写命令排队）、暂停未做、`api_list` 仍一次性返回（无 generation 渐进更新）、`indexd` 未做、`search_files` 上限 `MAX_VISITED=9000`/200 条不变。
 
 ## 1. 一句话现状
 
@@ -182,12 +188,12 @@ Expl/
 - [x] 回收站：沿用 `FINDER_DATA_DIR/Trash` 索引与重试逻辑；路径长度 >230 加 `\\?\`。〔Phase 1 内核已实现（`finder-core::fsops::fs_path` + trash 单测）；**Windows >230 长路径真机待验**〕
 - [ ] 可选：Shell 图标/缩略图（保留现有 SVG 图标作为默认，缩略图可用 `image` crate 或 Windows Shell）。〔未做（可选项）〕
 
-**Phase 3：Arke 风格内核增强（3–5 天，可迭代）**
-- [ ] 后台任务队列：复制/移动/删除支持进度、取消、暂停（先取消/进度，暂停后置）。
-- [ ] 目录列表 generation + 渐进更新；前端图标/列表视图虚拟滚动（超过约 2,000 项启用）。
-- [ ] 操作日志/撤销（复制、移动、删除、重命名）。
-- [ ] 可选 `indexd`：NTFS MFT/USN 文件名索引实现全盘快速搜索；先用 `notify` + SQLite/JSON 做小规模版本。
-- [ ] **验收**：1 万项目录可流畅滚动/切换视图/搜索不冻结 UI。
+**Phase 3：Arke 风格内核增强（3–5 天，可迭代）** — ✅ 2026-12-19 云主机 Linux 实测（探针 A1–E11 全 PASS + GUI 实测；Windows 真机待复验；`docs/phase3-report.md`）
+- [x] 后台任务队列：复制/移动/删除支持进度、取消（暂停后置）。〔`finder-core::tasks` 受控复制 256 KB 分块逐块查 `CancelToken`、取消清半成品；`finder-app::jobs::JobManager`（`api_job_start/get/cancel/list`，`finder-job` 事件 80 ms 节流 + 400 ms 轮询兜底）；探针 A/B 段 + GUI：进度卡 `phase3-job-progress.png`、完成 `phase3-job-done.png`、`Cancelling…` `phase3-job-cancelling.png`、`Copying was cancelled.` + 残留清空 `phase3-job-cancelled.png`；**暂停未做（按计划后置）**；Windows 真机待验〕
+- [x] 前端四视图虚拟滚动（超过 `VIRTUAL_MIN=300` 项启用；STATUS 原写「约 2,000 项」，实测将阈值降到 300 更早启用；10 000 项首屏渲染 图标 4 383→3 ms、列表 16 892→67 ms，DOM 10000+→140/34，滚动 avg 257.6/242.5/102.8 ms 对比空转基线 113–128 ms）。〔图标/列表/分栏/画廊全部窗口化；探针 E1–E11；**目录列表 generation + 渐进更新未做**：`api_list` 仍一次性返回（10 000 项 462 ms）〕
+- [x] 操作日志/撤销（复制、移动、删除、重命名）。〔`FINDER_DATA_DIR/ops.json` ≤300 条（`journal.rs`）；复制/移动/删除/清空沿用并扩展 Undo Toast（含取消后的部分结果）；新增重命名 Undo（`phase3-rename-undo.png` + 点击 Undo 落盘恢复实测）；View → Activity Log…（`phase3-activity-log.png`，9 条记录含 Rename/Mkdir/Copy）；**日志仅 Rust 侧写，Node 版不写**〕
+- [ ] 可选 `indexd`：NTFS MFT/USN 文件名索引实现全盘快速搜索；先用 `notify` + SQLite/JSON 做小规模版本。〔未做（可选项）；搜索仍为 `fsops::search_files`，10 000 项目录搜索 592 ms 命中 1 条，受 `MAX_VISITED=9000` 上限约束〕
+- [x] **验收**：1 万项目录可流畅滚动/切换视图/搜索不冻结 UI。〔Linux/Xvfb 软件渲染 10 000 项夹具实测：E1/E3–E11 全 PASS；`docs/phase3-report.md` §4.2–4.3；**Windows 真机复验清单见报告 §7**〕
 
 **Phase 4：打包发布（1–2 天）**
 - [ ] 应用图标（`.ico` 等）、产品名、版本、标识符；NSIS 或 MSI 安装包。
@@ -279,6 +285,7 @@ where link
 - 现有 Web 版：应用内回收站不是 Windows 回收站；无后台文件监听；图标/列表未虚拟滚动（>5,000 项变慢）；搜索上限 200 条 / 3.5 秒 / 9,000 项 / 深度 9；单窗口；Quick Look 依赖浏览器解码（HEIC/RAW 可能不支持）；界面英文、Windows 上提示仍显示 ⌘ 但支持 Ctrl。
 - Tauri 迁移风险：无边框透明窗口在 Win10/11 表现不同（圆角/阴影/缩放）；`backdrop-filter` 在 WebView2 正常，但真 Mica/Acrylic 需额外 DWM 调用并测试性能；WebView2 版本/显卡差异；`assetProtocol` 权限范围；从资源管理器拖入与系统右键菜单成本较高；Windows 文件锁导致删除失败需重试。
 - 许可证：Arke 为 AGPL-3.0-only；任何代码级复用都需重新评估许可证与 NOTICE，不能把 Arke 代码直接放进 MIT 项目。
+- Phase 3（Linux 侧实测后的遗留）：后台任务线程全程持全局 `mutation` 锁（复制/移动/删除运行期间新建/改名等写命令排队，读操作不受影响）；暂停/继续未做；任务注册表仅内存（重启后任务列表清空，`ops.json` 保留）；`ops.json` 仅 Rust 侧写入；虚拟滚动 >300 项启用、图标窗口化行高 120 px 且去 drop-shadow、列表/分栏行高 26 px；`api_list` 一次性返回无渐进更新；`indexd` 未做；Windows 真机待验（跨卷 `ERROR_NOT_SAME_DEVICE` 退化移动、WebView2 多线程表现、GPU 合成下帧时间）。
 
 ---
 
@@ -307,5 +314,5 @@ where link
 - [x] **Phase 0：Tauri 壳 + 玻璃/圆角/无边框窗口验证**（Linux 云主机通过；Windows 真机项待验）
 - [x] Phase 1：Rust API 迁移（Linux 云主机通过；Windows 运行时待真机复验）
 - [x] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）〔Linux 实测 + msvc 交叉类型检查通过；Windows 运行时与增强项「从资源管理器拖入」待真机/后续〕
-- [ ] Phase 3：后台任务队列、虚拟滚动、可选索引
+- [x] Phase 3：后台任务队列（进度/取消）、操作日志与重命名撤销、四视图虚拟滚动〔Linux 云主机实测 + msvc 交叉类型检查通过；Windows 真机待验；暂停、目录 generation 渐进更新、可选 `indexd` 未做〕
 - [ ] Phase 4：打包安装与回归

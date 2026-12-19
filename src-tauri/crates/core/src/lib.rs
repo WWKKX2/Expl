@@ -10,7 +10,9 @@ pub mod classify;
 pub mod fsops;
 pub mod model;
 pub mod pathutil;
+pub mod journal;
 pub mod tags;
+pub mod tasks;
 pub mod trash;
 
 /// 应用显示名（窗口标题 / 产品名）。

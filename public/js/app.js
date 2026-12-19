@@ -366,6 +366,9 @@ async function tauriApi(path, method, body) {
         case '/api/tags': return await call('api_tags');
         case '/api/tag-files': return await call('api_tag_files', { tag: q.get('tag') || '' });
         case '/api/trash': return await call('api_trash_list');
+        case '/api/job': return await call('api_job_get', { id: q.get('id') || '' });
+        case '/api/jobs': return await call('api_job_list');
+        case '/api/journal': return await call('api_journal');
         default: break;
       }
     } else if (method === 'POST') {
@@ -383,6 +386,8 @@ async function tauriApi(path, method, body) {
         case '/api/paste': return await call('api_paste', { sources: b.sources || [], destDir: b.destDir ?? '', mode: b.mode === 'cut' ? 'cut' : 'copy' });
         case '/api/tags': return await call('api_set_tags', { paths: b.paths || (b.path ? [b.path] : []), tag: b.tag, add: b.add !== false });
         case '/api/watch': return await call('api_watch', { path: b.path ?? null });
+        case '/api/jobs/start': return await call('api_job_start', { kind: b.kind, payload: b.payload ?? {} });
+        case '/api/jobs/cancel': return await call('api_job_cancel', { id: b.id });
         default: break;
       }
     }
@@ -425,6 +430,133 @@ async function loadTags() {
 /* ------------------------------------------------------------------ */
 /* Toast & undo                                                        */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Background jobs (desktop shell, Phase 3)                            */
+/* ------------------------------------------------------------------ */
+
+let jobPanelEl = null;
+const jobCards = new Map();
+
+function ensureJobPanel() {
+  if (jobPanelEl && jobPanelEl.isConnected) return jobPanelEl;
+  jobPanelEl = document.createElement('div');
+  jobPanelEl.id = 'jobPanel';
+  const root = els.toastRoot;
+  if (root && root.parentNode) root.parentNode.insertBefore(jobPanelEl, root);
+  else document.body.appendChild(jobPanelEl);
+  return jobPanelEl;
+}
+
+function jobTitleFor(kind, payload) {
+  switch (kind) {
+    case 'paste': return payload && payload.mode === 'cut' ? 'Moving…' : 'Copying…';
+    case 'trash': return 'Moving to Trash…';
+    case 'trash_delete': return 'Deleting…';
+    case 'trash_empty': return 'Emptying the Trash…';
+    default: return 'Working…';
+  }
+}
+
+function updateJobCard(info, title) {
+  if (!info || !info.id) return null;
+  let rec = jobCards.get(info.id);
+  if (!rec) {
+    const panel = ensureJobPanel();
+    const el = document.createElement('div');
+    el.className = 'job-card';
+    el.dataset.jobId = info.id;
+    el.innerHTML = '<div class="job-head"><span class="job-title"></span><button class="job-cancel" type="button">Cancel</button></div>' +
+      '<div class="job-bar"><div class="job-fill"></div></div>' +
+      '<div class="job-meta"><span class="job-count"></span><span class="job-bytes"></span></div>' +
+      '<div class="job-current"></div>';
+    const jobId = info.id;
+    const btn = el.querySelector('.job-cancel');
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Cancelling…';
+      try { await api('/api/jobs/cancel', { method: 'POST', body: { id: jobId } }); }
+      catch { btn.disabled = false; btn.textContent = 'Cancel'; }
+    });
+    rec = { el, title: title || jobTitleFor(info.kind, null) };
+    jobCards.set(info.id, rec);
+    panel.appendChild(el);
+  }
+  const el = rec.el;
+  el.querySelector('.job-title').textContent = rec.title;
+  const frac = info.bytesTotal > 0 ? info.bytesDone / info.bytesTotal
+    : (info.itemsTotal > 0 ? info.itemsDone / info.itemsTotal : -1);
+  const fill = el.querySelector('.job-fill');
+  if (frac < 0) {
+    fill.classList.add('indeterminate');
+    fill.style.width = '';
+  } else {
+    fill.classList.remove('indeterminate');
+    fill.style.width = `${Math.max(0, Math.min(100, Math.round(frac * 100)))}%`;
+  }
+  el.querySelector('.job-count').textContent = info.itemsTotal > 0
+    ? `${Math.min(info.itemsDone, info.itemsTotal)} of ${plural(info.itemsTotal, 'item')}` : '';
+  el.querySelector('.job-bytes').textContent = info.bytesTotal > 0
+    ? `${formatBytes(info.bytesDone)} of ${formatBytes(info.bytesTotal)}` : '';
+  el.querySelector('.job-current').textContent = info.current || '';
+  return rec;
+}
+
+function removeJobCard(id) {
+  const rec = jobCards.get(id);
+  if (!rec) return;
+  jobCards.delete(id);
+  rec.el.classList.add('out');
+  setTimeout(() => { if (rec.el.isConnected) rec.el.remove(); }, 190);
+}
+
+/**
+ * 启动一个后台任务并跟踪到终态。
+ * 桌面壳（tauriCore）走 /api/jobs/start + finder-job 事件 + /api/job 兜底轮询；Node 版直接走同步 /api/*。
+ * 返回任务 result；取消时若为桌面任务会带 cancelled:true（result 中只含已完成部分）。
+ */
+function runJob(kind, payload) {
+  return new Promise((resolve, reject) => {
+    const title = jobTitleFor(kind, payload);
+    let id = null;
+    let settled = false;
+    let unlisten = null;
+    let poll = null;
+    const settle = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (poll) clearInterval(poll);
+      try { if (typeof unlisten === 'function') unlisten(); } catch { /* ignore */ }
+      if (id) removeJobCard(id);
+      fn(arg);
+    };
+    const handle = (info) => {
+      if (settled || !info || !id || info.id !== id) return;
+      updateJobCard(info, title);
+      if (info.state === 'done') settle(resolve, info.result || {});
+      else if (info.state === 'cancelled') settle(resolve, Object.assign({ cancelled: true }, info.result || {}));
+      else if (info.state === 'failed') settle(reject, new Error(info.error || 'The operation couldn’t be completed.'));
+    };
+    const prime = () => Promise.resolve(tauriEvent ? tauriEvent.listen('finder-job', (ev) => handle(ev && ev.payload)) : null);
+    prime().then(async (un) => {
+      unlisten = un;
+      if (settled) { try { if (typeof unlisten === 'function') unlisten(); } catch { /* ignore */ } return; }
+      const start = await api('/api/jobs/start', { method: 'POST', body: { kind, payload: payload || {} } });
+      id = start && start.id;
+      if (!id) throw new Error('The background task couldn’t be started.');
+      let busy = false;
+      const sync = async () => {
+        if (settled || busy) return;
+        busy = true;
+        try { handle(await api(`/api/job?id=${encodeURIComponent(id)}`)); }
+        catch { /* ignore */ }
+        busy = false;
+      };
+      sync();
+      poll = setInterval(sync, 400);
+    }).catch((err) => settle(reject, err));
+  });
+}
 
 function showToast(message, { actionLabel = null, onAction = null, duration = 5600 } = {}) {
   const el = document.createElement('div');
@@ -969,20 +1101,26 @@ function emptyStateHTML() {
 /* Rendering — icon view                                               */
 /* ------------------------------------------------------------------ */
 
+function iconItemHTML(item) {
+  const selected = state.selection.has(item.path);
+  const tags = getTags(item.path);
+  const tip = state.search.active ? item.path : item.name;
+  return `<div class="icon-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" ` +
+    `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" data-tip="${esc(tip)}" draggable="true">` +
+    `<div class="icon-thumb">${fileIcon(item, { size: 68, thumb: true })}</div>` +
+    `<div class="icon-label"><span class="icon-name">${esc(item.name)}</span></div>` +
+    `<div class="icon-tags">${tagDotsHTML(tags)}</div>` +
+    `</div>`;
+}
+
 function renderIconView() {
   const items = state.items;
-  let html = '<div class="view view-icon" data-view="icon"><div class="icon-grid">';
-  for (const item of items) {
-    const selected = state.selection.has(item.path);
-    const tags = getTags(item.path);
-    const tip = state.search.active ? item.path : item.name;
-    html += `<div class="icon-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" ` +
-      `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" data-tip="${esc(tip)}" draggable="true">` +
-      `<div class="icon-thumb">${fileIcon(item, { size: 68, thumb: true })}</div>` +
-      `<div class="icon-label"><span class="icon-name">${esc(item.name)}</span></div>` +
-      `<div class="icon-tags">${tagDotsHTML(tags)}</div>` +
-      `</div>`;
+  if (items.length > VIRTUAL_MIN) {
+    // 大目录：只渲染视口附近的行，由 initVirtualIcon 填充
+    return '<div class="view view-icon v-win-mode" data-view="icon"><div class="icon-v-space"><div class="icon-grid v-win"></div></div></div>';
   }
+  let html = '<div class="view view-icon" data-view="icon"><div class="icon-grid">';
+  for (const item of items) html += iconItemHTML(item);
   html += '</div></div>';
   if (!items.length) html += emptyStateHTML();
   return html;
@@ -1045,7 +1183,12 @@ function listRowHTML(item, depth, index) {
 function renderListView() {
   computeListRows();
   const rows = state.listRows;
-  let html = '<div class="view view-list" data-view="list">' + listHeaderHTML() + '<div class="list-body">';
+  let html = '<div class="view view-list" data-view="list">' + listHeaderHTML();
+  if (rows.length > VIRTUAL_MIN) {
+    // 大目录：行窗口化，由 initVirtualList 填充
+    return html + '<div class="list-body v-win-list"><div class="lv-pad lv-top"></div><div class="lv-rows"></div><div class="lv-pad lv-bot"></div></div></div>';
+  }
+  html += '<div class="list-body">';
   for (let i = 0; i < rows.length; i += 1) {
     html += listRowHTML(rows[i].item, rows[i].depth, i);
   }
@@ -1097,6 +1240,11 @@ function renderColumnView() {
       const isLast = ci === cd.columns.length - 1;
       const items = isLast ? state.items : processItems(col.raw, {});
       const childPath = !isLast ? cd.chain[ci + 1].path : null;
+      if (items.length > VIRTUAL_MIN) {
+        // 大目录列：只渲染视口附近的条目，由 initVirtualColumn 填充
+        html += `<div class="col-column" data-col-path="${esc(col.path || '')}" data-vcol="1" data-col-index="${ci}"><div class="cv-pad cv-top"></div><div class="cv-rows"></div><div class="cv-pad cv-bot"></div></div>`;
+        continue;
+      }
       html += `<div class="col-column" data-col-path="${esc(col.path || '')}">`;
       for (const item of items) {
         let cls = '';
@@ -1208,20 +1356,26 @@ function galleryPreviewHTML(item) {
   return `<div class="gallery-preview">${art}</div><div class="gallery-meta">${galleryMetaHTML(item)}</div>`;
 }
 
+function galleryStripItemHTML(item, sel) {
+  const selected = !!sel && sel.path === item.path;
+  return `<div class="strip-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" role="button" ` +
+    `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" draggable="true" title="${esc(item.name)}">` +
+    `<span class="strip-thumb">${fileIcon(item, { size: 42, thumb: true })}</span>` +
+    `<span class="strip-name">${esc(item.name)}</span>` +
+    `</div>`;
+}
+
 function renderGalleryView() {
   const items = state.items;
   const sel = gallerySelectedItem();
   let html = '<div class="view view-gallery" data-view="gallery">';
   html += `<div class="gallery-stage">${sel ? galleryPreviewHTML(sel) : ''}</div>`;
-  html += '<div class="gallery-strip">';
-  for (const item of items) {
-    const selected = !!sel && sel.path === item.path;
-    html += `<div class="strip-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" role="button" ` +
-      `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" draggable="true" title="${esc(item.name)}">` +
-      `<span class="strip-thumb">${fileIcon(item, { size: 42, thumb: true })}</span>` +
-      `<span class="strip-name">${esc(item.name)}</span>` +
-      `</div>`;
+  if (items.length > VIRTUAL_MIN) {
+    // 大目录：底部胶片条横向窗口化，由 initVirtualGallery 填充
+    return html + '<div class="gallery-strip v-win-strip"><div class="gv-pad gv-left"></div><div class="gv-items"></div><div class="gv-pad gv-right"></div></div></div>';
   }
+  html += '<div class="gallery-strip">';
+  for (const item of items) html += galleryStripItemHTML(item, sel);
   html += '</div></div>';
   if (!items.length) html += emptyStateHTML();
   return html;
@@ -1264,6 +1418,7 @@ function updateGalleryStage() {
   const stage = view.querySelector('.gallery-stage');
   const sel = gallerySelectedItem();
   if (stage) stage.innerHTML = sel ? galleryPreviewHTML(sel) : '';
+  if (sel && vList && vList.kind === 'gallery') virtualRevealPath(sel.path);
   $$('.strip-item', view).forEach((el) => el.classList.toggle('selected', !!sel && el.dataset.path === sel.path));
   if (sel) {
     const stripEl = view.querySelector('.strip-item.selected');
@@ -1297,7 +1452,269 @@ function restoreScroll(saved) {
     const s = saved[i];
     if (s) { el.scrollTop = s.top; el.scrollLeft = s.left; }
   });
+  if (vList) syncVirtual(true);
 }
+
+/* ------------------------------------------------------------------ */
+/* 虚拟滚动（Phase 3）：超过 VIRTUAL_MIN 项的目录只渲染视口附近的 DOM    */
+/* 图标网格 / 列表 / 分栏列 / 画廊胶片条四种视图共用同一套窗口化机制      */
+/* ------------------------------------------------------------------ */
+
+const VIRTUAL_MIN = 300;
+const V_OVERSCAN = 8;
+const LIST_ROW_H = 26;
+const COL_ROW_H = 26;
+const GALLERY_ITEM_W = 89;
+let vList = null;
+let vScrollRaf = 0;
+
+function initVirtualIcon() {
+  const viewEl = els.content.querySelector('.view-icon.v-win-mode');
+  if (!viewEl) return;
+  const spaceEl = viewEl.querySelector('.icon-v-space');
+  const gridEl = spaceEl.querySelector('.icon-grid');
+  const items = state.items;
+  const padTop = 20;
+  const padBottom = 34;
+  const vh = viewEl.clientHeight || 700;
+  const gw = viewEl.clientWidth || 800;
+  let cols = Math.max(1, Math.floor((gw - 32 + 2) / 106));
+  const guessRowH = 128;
+  const guessRows = Math.min(Math.ceil(items.length / cols), Math.ceil(vh / guessRowH) + V_OVERSCAN * 2 + 2);
+  let probe = '';
+  for (let i = 0; i < Math.min(items.length, guessRows * cols); i += 1) probe += iconItemHTML(items[i]);
+  gridEl.innerHTML = probe;
+  gridEl.style.top = `${padTop}px`;
+  const tracks = getComputedStyle(gridEl).gridTemplateColumns;
+  if (tracks && tracks !== 'none') cols = Math.max(1, tracks.split(' ').filter((t) => t && t !== 'none').length);
+  const firstEl = gridEl.firstElementChild;
+  const itemH = firstEl ? Math.round(firstEl.getBoundingClientRect().height) : 120;
+  const rowH = (itemH || 120) + 8;
+  const totalRows = Math.ceil(items.length / cols);
+  const totalH = padTop + totalRows * rowH - 8 + padBottom;
+  spaceEl.style.height = `${Math.max(totalH, vh)}px`;
+  vList = { kind: 'icon', scroller: viewEl, grid: gridEl, space: spaceEl, items, cols, rowH, padTop, padBottom, totalRows, firstRow: 0, lastRow: 0 };
+  syncVirtualIcon(true);
+}
+
+function syncVirtualIcon(force) {
+  const v = vList;
+  const st = v.scroller.scrollTop;
+  const vh = v.scroller.clientHeight || 700;
+  const startRow = Math.max(0, Math.floor(Math.max(0, st - v.padTop) / v.rowH));
+  const endRow = Math.min(v.totalRows, Math.ceil(Math.max(0, st - v.padTop + vh) / v.rowH));
+  // 滞回：可见范围仍在已渲染窗口内部时不动 DOM，只有快滚出缓冲区才重排
+  if (!force && v.lastRow > v.firstRow && startRow >= v.firstRow + 1 && endRow <= v.lastRow - 1) return;
+  const firstRow = Math.max(0, startRow - V_OVERSCAN);
+  const lastRow = Math.min(v.totalRows, endRow + V_OVERSCAN);
+  if (!force && firstRow === v.firstRow && lastRow === v.lastRow) return;
+  v.firstRow = firstRow;
+  v.lastRow = lastRow;
+  const from = firstRow * v.cols;
+  const to = Math.min(v.items.length, lastRow * v.cols);
+  let html = '';
+  for (let i = from; i < to; i += 1) html += iconItemHTML(v.items[i]);
+  v.grid.innerHTML = html;
+  v.grid.style.top = `${v.padTop + firstRow * v.rowH}px`;
+}
+
+function initVirtualList() {
+  const body = els.content.querySelector('.list-body.v-win-list');
+  if (!body) return;
+  vList = {
+    kind: 'list', scroller: body, rows: state.listRows, rowH: LIST_ROW_H,
+    rowsEl: body.querySelector('.lv-rows'), topPad: body.querySelector('.lv-top'), botPad: body.querySelector('.lv-bot'),
+    first: -1, last: -1,
+  };
+  syncVirtualList(true);
+}
+
+function syncVirtualList(force) {
+  const v = vList;
+  const st = v.scroller.scrollTop;
+  const vh = v.scroller.clientHeight || 700;
+  const n = v.rows.length;
+  const start = Math.max(0, Math.floor(st / v.rowH));
+  const end = Math.min(n, Math.ceil((st + vh) / v.rowH));
+  // 滞回：可见范围仍在已渲染窗口内部时不重排 DOM
+  if (!force && v.last > v.first && start >= v.first + 1 && end <= v.last - 1) return;
+  const first = Math.max(0, start - V_OVERSCAN);
+  const last = Math.min(n, end + V_OVERSCAN);
+  if (!force && first === v.first && last === v.last) return;
+  v.first = first;
+  v.last = last;
+  let html = '';
+  for (let i = first; i < last; i += 1) html += listRowHTML(v.rows[i].item, v.rows[i].depth, i);
+  v.rowsEl.innerHTML = html;
+  v.topPad.style.height = `${first * v.rowH}px`;
+  v.botPad.style.height = `${(n - last) * v.rowH}px`;
+}
+
+function initVirtualColumn() {
+  const colsEl = [...els.content.querySelectorAll('.col-column[data-vcol="1"]')];
+  if (!colsEl.length) return;
+  const cd = state.columnData;
+  if (!cd) return;
+  const virtual = state.search.active || state.location.kind !== 'folder';
+  const recs = colsEl.map((el) => {
+    const ci = Number(el.dataset.colIndex);
+    const isLast = ci === cd.columns.length - 1;
+    const items = isLast ? state.items : processItems(cd.columns[ci].raw, {});
+    return {
+      scroller: el, items, virtual, isLast, isLastColumn: isLast,
+      childPath: !isLast ? cd.chain[ci + 1].path : null,
+      rowsEl: el.querySelector('.cv-rows'), topPad: el.querySelector('.cv-top'), botPad: el.querySelector('.cv-bot'),
+      first: -1, last: -1,
+    };
+  });
+  vList = { kind: 'column', cols: recs };
+  syncVirtualColumn(true);
+}
+
+function syncVirtualColumn(force) {
+  const v = vList;
+  for (const rec of v.cols) {
+    const st = rec.scroller.scrollTop;
+    const vh = rec.scroller.clientHeight || 700;
+    const n = rec.items.length;
+    const start = Math.max(0, Math.floor(Math.max(0, st - 6) / COL_ROW_H));
+    const end = Math.min(n, Math.ceil((Math.max(0, st - 6) + vh) / COL_ROW_H));
+    if (!force && rec.last > rec.first && start >= rec.first + 1 && end <= rec.last - 1) continue;
+    const first = Math.max(0, start - V_OVERSCAN);
+    const last = Math.min(n, end + V_OVERSCAN);
+    if (!force && first === rec.first && last === rec.last) continue;
+    rec.first = first;
+    rec.last = last;
+    let html = '';
+    for (let i = first; i < last; i += 1) {
+      const item = rec.items[i];
+      let cls = '';
+      if (!rec.isLast && rec.childPath && samePath(item.path, rec.childPath)) cls = 'ancestor';
+      else if (state.selection.has(item.path)) cls = 'selected';
+      html += columnItemHTML(item, cls, rec.virtual);
+    }
+    rec.rowsEl.innerHTML = html;
+    rec.topPad.style.height = `${Math.max(0, first * COL_ROW_H)}px`;
+    rec.botPad.style.height = `${Math.max(0, (n - last) * COL_ROW_H)}px`;
+  }
+}
+
+function initVirtualGallery() {
+  const strip = els.content.querySelector('.gallery-strip.v-win-strip');
+  if (!strip) return;
+  vList = {
+    kind: 'gallery', scroller: strip, items: state.items,
+    itemsEl: strip.querySelector('.gv-items'), leftPad: strip.querySelector('.gv-left'), rightPad: strip.querySelector('.gv-right'),
+    first: -1, last: -1,
+  };
+  syncVirtualGallery(true);
+}
+
+function syncVirtualGallery(force) {
+  const v = vList;
+  const n = v.items.length;
+  const st = v.scroller.scrollLeft;
+  const vw = v.scroller.clientWidth || 900;
+  const start = Math.max(0, Math.floor(Math.max(0, st - 16) / GALLERY_ITEM_W));
+  const end = Math.min(n, Math.ceil(Math.max(0, st - 16 + vw) / GALLERY_ITEM_W));
+  if (!force && v.last > v.first && start >= v.first + 1 && end <= v.last - 1) return;
+  const first = Math.max(0, start - V_OVERSCAN);
+  const last = Math.min(n, end + V_OVERSCAN);
+  if (!force && first === v.first && last === v.last) return;
+  v.first = first;
+  v.last = last;
+  const sel = gallerySelectedItem();
+  let html = '';
+  for (let i = first; i < last; i += 1) html += galleryStripItemHTML(v.items[i], sel);
+  v.itemsEl.innerHTML = html;
+  v.leftPad.style.width = `${first * GALLERY_ITEM_W}px`;
+  v.rightPad.style.width = `${(n - last) * GALLERY_ITEM_W}px`;
+}
+
+function initVirtual() {
+  vList = null;
+  const view = effectiveView();
+  if (view === 'icon') initVirtualIcon();
+  else if (view === 'list') initVirtualList();
+  else if (view === 'column') initVirtualColumn();
+  else if (view === 'gallery') initVirtualGallery();
+}
+
+function syncVirtual(force = false) {
+  if (!vList) return;
+  if (vList.kind === 'icon') syncVirtualIcon(force);
+  else if (vList.kind === 'list') syncVirtualList(force);
+  else if (vList.kind === 'column') syncVirtualColumn(force);
+  else if (vList.kind === 'gallery') syncVirtualGallery(force);
+}
+
+function onVirtualScroll(e) {
+  if (!vList) return;
+  const isCol = vList.kind === 'column' && vList.cols.some((r) => r.scroller === e.target);
+  if (e.target !== vList.scroller && !isCol) return;
+  if (vScrollRaf) return;
+  vScrollRaf = requestAnimationFrame(() => {
+    vScrollRaf = 0;
+    syncVirtual(false);
+  });
+}
+
+/** 虚拟模式下把指定路径滚入视口并重排窗口；路径不在当前虚拟数据中时返回 false。 */
+function virtualRevealPath(path) {
+  if (!vList || !path) return false;
+  let changed = false;
+  if (vList.kind === 'icon') {
+    const idx = vList.items.findIndex((it) => it.path === path);
+    if (idx < 0) return false;
+    const row = Math.floor(idx / vList.cols);
+    const top = vList.padTop + row * vList.rowH;
+    const bottom = top + vList.rowH;
+    const sc = vList.scroller;
+    if (top < sc.scrollTop) sc.scrollTop = Math.max(0, top - 8);
+    else if (bottom > sc.scrollTop + sc.clientHeight) sc.scrollTop = bottom - sc.clientHeight + 12;
+    changed = true;
+  } else if (vList.kind === 'list') {
+    const idx = vList.rows.findIndex((r) => r.item.path === path);
+    if (idx < 0) return false;
+    const top = idx * vList.rowH;
+    const bottom = top + vList.rowH;
+    const sc = vList.scroller;
+    if (top < sc.scrollTop) sc.scrollTop = top;
+    else if (bottom > sc.scrollTop + sc.clientHeight) sc.scrollTop = bottom - sc.clientHeight + 8;
+    changed = true;
+  } else if (vList.kind === 'column') {
+    for (const rec of vList.cols) {
+      const idx = rec.items.findIndex((it) => it.path === path);
+      if (idx < 0) continue;
+      const top = 6 + idx * COL_ROW_H;
+      const bottom = top + COL_ROW_H;
+      const sc = rec.scroller;
+      if (top < sc.scrollTop || bottom > sc.scrollTop + sc.clientHeight) sc.scrollTop = Math.max(0, top - 120);
+      changed = true;
+      break;
+    }
+    if (!changed) return false;
+  } else if (vList.kind === 'gallery') {
+    const idx = vList.items.findIndex((it) => it.path === path);
+    if (idx < 0) return false;
+    const left = 16 + idx * GALLERY_ITEM_W;
+    const right = left + GALLERY_ITEM_W;
+    const sc = vList.scroller;
+    if (left < sc.scrollLeft || right > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = Math.max(0, left - GALLERY_ITEM_W * 2);
+    changed = true;
+  }
+  if (changed) syncVirtual(true);
+  return changed;
+}
+
+let vResizeTimer = 0;
+window.addEventListener('resize', () => {
+  if (!vList || vList.kind !== 'icon') return;
+  clearTimeout(vResizeTimer);
+  vResizeTimer = setTimeout(() => {
+    if (vList && vList.kind === 'icon' && els.content.querySelector('.view-icon.v-win-mode')) renderContent({ preserveScroll: true });
+  }, 140);
+});
 
 function renderContent({ preserveScroll = false } = {}) {
   const saved = preserveScroll ? captureScroll() : null;
@@ -1305,16 +1722,41 @@ function renderContent({ preserveScroll = false } = {}) {
   rebuildIndex();
   els.content.innerHTML = renderViewHTML();
   els.content.dataset.view = effectiveView();
+  initVirtual();
   if (saved) restoreScroll(saved);
   if (effectiveView() === 'column') {
     const viewCol = els.content.querySelector('.view-column');
     if (viewCol && !saved) viewCol.scrollLeft = viewCol.scrollWidth;
+    if (vList && vList.kind === 'column') {
+      // 虚拟列：先把选中项 / 当前路径的祖先项滚到可见位置，再让浏览器做 nearest 对齐
+      const cd = state.columnData;
+      let changed = false;
+      if (cd) {
+        for (let ci = 0; ci < vList.cols.length; ci += 1) {
+          const rec = vList.cols[ci];
+          const idx = rec.childPath
+            ? rec.items.findIndex((it) => samePath(it.path, rec.childPath))
+            : rec.items.findIndex((it) => state.selection.has(it.path));
+          if (idx < 0) continue;
+          const top = 6 + idx * COL_ROW_H;
+          const sc = rec.scroller;
+          const vh = sc.clientHeight || 700;
+          if (top < sc.scrollTop || top + COL_ROW_H > sc.scrollTop + vh) {
+            sc.scrollTop = Math.max(0, top - vh / 2 + COL_ROW_H / 2);
+            changed = true;
+          }
+        }
+      }
+      if (changed) syncVirtual(true);
+    }
     const selectedCol = els.content.querySelector('.col-item.selected');
     if (selectedCol) selectedCol.scrollIntoView({ block: 'nearest' });
     kickPreviewLoads(els.content);
   } else if (effectiveView() === 'gallery') {
     kickGalleryLoads();
     if (!saved) {
+      const gsel = gallerySelectedItem();
+      if (gsel && vList && vList.kind === 'gallery') virtualRevealPath(gsel.path);
       const stripEl = els.content.querySelector('.strip-item.selected');
       if (stripEl) stripEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
@@ -1646,6 +2088,7 @@ async function goUp() {
 /* ------------------------------------------------------------------ */
 
 function scrollPathIntoView(path) {
+  if (vList && virtualRevealPath(path)) return;
   const el = [...els.content.querySelectorAll('[data-path]')].find((n) => n.dataset.path === path);
   if (el) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -2107,6 +2550,43 @@ function validateItemName(name, raw) {
   return null;
 }
 
+function formatLogTime(ms) {
+  const d = new Date(ms || 0);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+async function openActivityLog() {
+  let entries = [];
+  try { entries = await api('/api/journal'); }
+  catch (err) { openAlert('The activity log couldn’t be loaded.', err.message); return; }
+  entries = Array.isArray(entries) ? entries : [];
+  const rows = entries.length
+    ? entries.map((e) => `<div class="log-row"><span class="log-time">${esc(formatLogTime(e.at))}</span>` +
+        `<span class="log-kind">${esc(String(e.kind || '').replace(/[_-]/g, ' '))}</span>` +
+        `<span class="log-summary">${esc(e.summary || '')}</span></div>`).join('')
+    : '<div class="log-empty">No operations have been recorded yet.</div>';
+  return new Promise((resolve) => {
+    const layer = createOverlayLayer(
+      `<div class="mac-dialog log-dialog" role="dialog" aria-modal="true">` +
+        `<div class="log-head"><h2>Activity Log</h2><span class="log-sub">${entries.length ? `${entries.length === 1 ? '1 entry' : `${entries.length} entries`} · newest first` : 'Empty'}</span></div>` +
+        `<div class="log-list">${rows}</div>` +
+        `<div class="mac-dialog-actions"><button class="mac-btn" type="button" data-dialog="confirm">Done</button></div>` +
+      `</div>`
+    );
+    const el = layer.firstElementChild;
+    let entry = null;
+    const finish = () => closeModal(entry, { immediate: true });
+    el.querySelector('[data-dialog="confirm"]').addEventListener('click', finish);
+    layer.addEventListener('mousedown', (e) => { if (e.target === layer) finish(); });
+    entry = registerModal({
+      layer, el,
+      onKey: (e) => { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); finish(); } },
+      onClose: () => resolve(),
+    });
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Opening items                                                       */
 /* ------------------------------------------------------------------ */
@@ -2169,6 +2649,18 @@ async function newFolder() {
   }
 }
 
+async function undoRename(fromName, currentPath) {
+  try {
+    const res = await api('/api/rename', { method: 'POST', body: { path: currentPath, newName: fromName } });
+    setTagMap(res.tags);
+    state.pendingSelect = [res.path];
+    state.lastSelected = res.path;
+    await refresh({ keepSelection: false });
+  } catch (err) {
+    openAlert('The rename couldn’t be undone.', err.message);
+  }
+}
+
 async function renameWithDialog(item) {
   if (!item) return;
   const oldName = item.name;
@@ -2188,6 +2680,10 @@ async function renameWithDialog(item) {
     state.pendingSelect = [res.path];
     state.lastSelected = res.path;
     await refresh({ keepSelection: false });
+    showToast(`Renamed to “${truncate(res.name, 34)}”`, {
+      actionLabel: 'Undo',
+      onAction: () => undoRename(oldName, res.path),
+    });
   } catch (err) {
     await openAlert(`The name “${truncate(value, 30)}” couldn’t be used.`, err.message);
   }
@@ -2243,6 +2739,12 @@ function startInlineRename(path, { isNew = false, fallbackItem = null } = {}) {
       state.pendingSelect = [res.path];
       state.lastSelected = res.path;
       await refresh({ keepSelection: false });
+      if (!isNew) {
+        showToast(`Renamed to “${truncate(res.name, 34)}”`, {
+          actionLabel: 'Undo',
+          onAction: () => undoRename(oldName, res.path),
+        });
+      }
     } catch (err) {
       renderContent({ preserveScroll: true });
       await openAlert(`The name “${truncate(value, 30)}” couldn’t be used.`, err.message);
@@ -2322,9 +2824,12 @@ async function trashItems(paths) {
   const unique = [...new Set(paths || [])];
   if (!unique.length) return;
   try {
-    const res = await api('/api/trash', { method: 'POST', body: { paths: unique } });
+    const res = tauriCore
+      ? await runJob('trash', { paths: unique })
+      : await api('/api/trash', { method: 'POST', body: { paths: unique } });
     setTagMap(res.tags);
     const entries = res.entries || [];
+    const cancelled = !!res.cancelled;
     const ids = entries.map((e) => e.id);
     const gone = new Set(entries.map((e) => normKey(e.originalPath)));
     for (const p of unique) {
@@ -2339,9 +2844,12 @@ async function trashItems(paths) {
     if (state.lastSelected && gone.has(normKey(state.lastSelected))) state.lastSelected = null;
     await refresh({ keepSelection: true });
     await refreshTrashCount();
-    if (!entries.length) return;
+    if (!entries.length) {
+      if (cancelled) showToast('Moving to the Trash was cancelled.', { duration: 3000 });
+      return;
+    }
     const label = entries.length === 1 ? `“${truncate(entries[0].name, 34)}”` : plural(entries.length, 'item');
-    showToast(`Moved ${label} to Trash`, {
+    showToast(cancelled ? `Moving stopped — ${entries.length === 1 ? label : plural(entries.length, 'item')} moved to Trash` : `Moved ${label} to Trash`, {
       actionLabel: 'Undo',
       onAction: () => undoRestore(ids),
     });
@@ -2391,9 +2899,19 @@ async function deleteTrashItems(ids) {
   ids = (ids || []).filter(Boolean);
   if (!ids.length) return;
   try {
-    await api('/api/trash/delete', { method: 'POST', body: { ids } });
-    await refresh({ keepSelection: true });
-    await refreshTrashCount();
+    if (tauriCore) {
+      const res = await runJob('trash_delete', { ids });
+      await refresh({ keepSelection: true });
+      await refreshTrashCount();
+      if (res.cancelled) {
+        const n = res.deleted || 0;
+        showToast(`Deleting was cancelled${n ? ` — ${plural(n, 'item')} deleted` : ''}.`, { duration: 3200 });
+      }
+    } else {
+      await api('/api/trash/delete', { method: 'POST', body: { ids } });
+      await refresh({ keepSelection: true });
+      await refreshTrashCount();
+    }
   } catch (err) {
     openAlert('The items couldn’t be deleted.', err.message);
   }
@@ -2426,11 +2944,24 @@ async function emptyTrash() {
   });
   if (!ok) return;
   try {
-    await api('/api/trash/empty', { method: 'POST', body: {} });
-    if (state.info) state.info.trashCount = 0;
-    state.cutPaths.clear();
-    if (state.location.kind === 'trash') await refresh({ keepSelection: false });
-    updateDockState();
+    if (tauriCore) {
+      const res = await runJob('trash_empty', {});
+      if (state.info) state.info.trashCount = 0;
+      state.cutPaths.clear();
+      if (state.location.kind === 'trash') await refresh({ keepSelection: false });
+      await refreshTrashCount();
+      updateDockState();
+      if (res.cancelled) {
+        const n = res.removed || 0;
+        showToast(`Emptying the Trash was cancelled${n ? ` — ${plural(n, 'item')} deleted` : ''}.`, { duration: 3200 });
+      }
+    } else {
+      await api('/api/trash/empty', { method: 'POST', body: {} });
+      if (state.info) state.info.trashCount = 0;
+      state.cutPaths.clear();
+      if (state.location.kind === 'trash') await refresh({ keepSelection: false });
+      updateDockState();
+    }
   } catch (err) {
     openAlert('The Trash couldn’t be emptied.', err.message);
   }
@@ -2488,28 +3019,30 @@ async function pasteInto(destDir) {
   if (!state.clipboard || !state.clipboard.paths.length || !destDir) return;
   const { mode, paths } = state.clipboard;
   try {
-    const res = await api('/api/paste', { method: 'POST', body: { sources: paths, destDir, mode } });
+    const res = tauriCore
+      ? await runJob('paste', { sources: paths, destDir, mode })
+      : await api('/api/paste', { method: 'POST', body: { sources: paths, destDir, mode } });
     setTagMap(res.tags);
     const done = (res.results || []).filter((r) => !r.skipped);
-    if (mode === 'cut') state.clipboard = null;
+    const cancelled = !!res.cancelled;
+    if (mode === 'cut' && !cancelled) state.clipboard = null;
     state.cutPaths = new Set();
     if (done.length) {
       state.pendingSelect = done.map((r) => r.to);
       state.lastSelected = state.pendingSelect[state.pendingSelect.length - 1];
     }
     await refresh({ keepSelection: false });
-    if (!done.length) return;
-    if (mode === 'copy') {
-      showToast(`Copied ${done.length === 1 ? `“${truncate(baseName(done[0].to), 34)}”` : plural(done.length, 'item')}`, {
-        actionLabel: 'Undo',
-        onAction: () => undoTrashCopies(done.map((r) => r.to)),
-      });
-    } else {
-      showToast(`Moved ${done.length === 1 ? `“${truncate(baseName(done[0].to), 34)}”` : plural(done.length, 'item')}`, {
-        actionLabel: 'Undo',
-        onAction: () => undoMoveBack(done),
-      });
+    const verbing = mode === 'copy' ? 'Copying' : 'Moving';
+    if (!done.length) {
+      if (cancelled) showToast(`${verbing} was cancelled.`, { duration: 3000 });
+      return;
     }
+    const what = done.length === 1 ? `“${truncate(baseName(done[0].to), 34)}”` : plural(done.length, 'item');
+    const undoOpt = mode === 'copy'
+      ? { actionLabel: 'Undo', onAction: () => undoTrashCopies(done.map((r) => r.to)) }
+      : { actionLabel: 'Undo', onAction: () => undoMoveBack(done) };
+    if (cancelled) showToast(`${verbing} stopped — ${what} ${mode === 'copy' ? 'copied' : 'moved'}`, undoOpt);
+    else showToast(`${mode === 'copy' ? 'Copied' : 'Moved'} ${what}`, undoOpt);
   } catch (err) {
     openAlert('The items couldn’t be pasted.', err.message);
   }
@@ -2532,16 +3065,24 @@ async function movePathsTo(paths, destDir) {
     }
   }
   try {
-    const res = await api('/api/paste', { method: 'POST', body: { sources, destDir, mode: 'cut' } });
+    const res = tauriCore
+      ? await runJob('paste', { sources, destDir, mode: 'cut' })
+      : await api('/api/paste', { method: 'POST', body: { sources, destDir, mode: 'cut' } });
     setTagMap(res.tags);
     const done = (res.results || []).filter((r) => !r.skipped);
-    if (!done.length) return;
+    const cancelled = !!res.cancelled;
+    if (!done.length) {
+      if (cancelled) showToast('Moving was cancelled.', { duration: 3000 });
+      return;
+    }
     state.selection = new Set();
     state.lastSelected = null;
     state.pendingSelect = null;
     await refresh({ keepSelection: false });
     const n = done.length;
-    showToast(`Moved ${n === 1 ? `“${truncate(baseName(done[0].to), 30)}”` : plural(n, 'item')} to “${truncate(baseName(destDir) || destDir, 26)}”`, {
+    const what = n === 1 ? `“${truncate(baseName(done[0].to), 30)}”` : plural(n, 'item');
+    const destLabel = truncate(baseName(destDir) || destDir, 26);
+    showToast(cancelled ? `Moving stopped — ${what} moved to “${destLabel}”` : `Moved ${what} to “${destLabel}”`, {
       actionLabel: 'Undo',
       onAction: () => undoMoveBack(done),
     });
@@ -3173,6 +3714,8 @@ function buildMenu(id) {
         { label: state.showSidebar ? 'Hide Sidebar' : 'Show Sidebar', shortcut: '⌥⌘S', onClick: toggleSidebar },
         { label: state.showPathbar ? 'Hide Path Bar' : 'Show Path Bar', shortcut: '⌥⌘P', onClick: togglePathbar },
         { label: state.showHidden ? 'Hide Hidden Files' : 'Show Hidden Files', shortcut: '⇧⌘.', onClick: toggleHidden },
+        { sep: true },
+        { label: 'Activity Log…', onClick: openActivityLog },
       ];
     case 'go': {
       const items = [
@@ -3570,6 +4113,7 @@ function onContentContextMenu(e) {
 }
 
 function initContentEvents() {
+  els.content.addEventListener('scroll', onVirtualScroll, true);
   els.content.addEventListener('click', onContentClick);
   els.content.addEventListener('dblclick', onContentDblClick);
   els.content.addEventListener('contextmenu', onContentContextMenu);

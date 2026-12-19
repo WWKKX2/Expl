@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
+mod jobs;
 mod watch;
 
 /// 全局应用状态：数据目录（`FINDER_DATA_DIR` 或 `~/.macfinder`）+ 变更类操作的串行锁
@@ -21,6 +22,8 @@ pub struct AppState {
     mutation: Arc<Mutex<()>>,
     /// 当前生效的目录监听（同一时刻至多一个；`api_watch` 替换 / 停止）。
     watcher: Arc<Mutex<Option<watch::WatchHandle>>>,
+    /// 后台任务注册表（Phase 3：复制/移动/删除的进度与取消）。
+    jobs: Arc<jobs::JobManager>,
 }
 
 impl AppState {
@@ -29,6 +32,7 @@ impl AppState {
             data_dir: Arc::new(finder_platform::data_dir()),
             mutation: Arc::new(Mutex::new(())),
             watcher: Arc::new(Mutex::new(None)),
+            jobs: Arc::new(jobs::JobManager::new()),
         }
     }
 
@@ -83,6 +87,15 @@ fn home_string() -> String {
     let h = finder_platform::home_dir();
     let s = h.to_string_lossy().into_owned();
     normalize_path(&s).unwrap_or(s)
+}
+
+/// 追加一条操作日志（写失败不影响主操作）。
+fn note(st: &AppState, kind: &str, summary: impl Into<String>, detail: serde_json::Value) {
+    let _ = finder_core::journal::append(st.data_dir(), kind, summary, detail);
+}
+
+fn items_word(n: usize) -> &'static str {
+    if n == 1 { "item" } else { "items" }
 }
 
 /* ------------------------------------------------------------------ */
@@ -225,9 +238,11 @@ async fn api_mkdir(
     parent: String,
     name: Option<String>,
 ) -> Result<MkdirResult, String> {
-    run_locked(state.inner(), move |_st| {
+    run_locked(state.inner(), move |st| {
         let dir = normalize_path(&parent)?;
-        fsops::mkdir(&dir, name.as_deref())
+        let res = fsops::mkdir(&dir, name.as_deref())?;
+        note(st, "mkdir", format!("Created “{}”", res.name), serde_json::json!({ "path": res.path }));
+        Ok(res)
     })
     .await
 }
@@ -240,7 +255,17 @@ async fn api_rename(
     new_name: String,
 ) -> Result<RenameResult, String> {
     run_locked(state.inner(), move |st| {
-        fsops::rename(&path, &new_name, st.data_dir())
+        let from = normalize_path(&path)?;
+        let res = fsops::rename(&path, &new_name, st.data_dir())?;
+        if !finder_core::pathutil::same_path(&from, &res.path) {
+            note(
+                st,
+                "rename",
+                format!("Renamed “{}” to “{}”", finder_core::pathutil::basename(&from), res.name),
+                serde_json::json!({ "from": from, "to": res.path, "name": res.name }),
+            );
+        }
+        Ok(res)
     })
     .await
 }
@@ -252,7 +277,15 @@ async fn api_duplicate(
     paths: Vec<String>,
 ) -> Result<DuplicateResult, String> {
     run_locked(state.inner(), move |st| {
-        fsops::duplicate(&paths, st.data_dir())
+        let res = fsops::duplicate(&paths, st.data_dir())?;
+        let n = res.results.len();
+        note(
+            st,
+            "duplicate",
+            format!("Duplicated {} {}", n, items_word(n)),
+            serde_json::json!({ "results": res.results }),
+        );
+        Ok(res)
     })
     .await
 }
@@ -267,7 +300,16 @@ async fn api_paste(
 ) -> Result<PasteResult, String> {
     let mode = mode.unwrap_or_else(|| "copy".to_string());
     run_locked(state.inner(), move |st| {
-        fsops::paste(&sources, &dest_dir, &mode, st.data_dir())
+        let res = fsops::paste(&sources, &dest_dir, &mode, st.data_dir())?;
+        let done = res.results.iter().filter(|r| r.skipped != Some(true)).count();
+        let verb = if mode == "cut" { "Moved" } else { "Copied" };
+        note(
+            st,
+            if mode == "cut" { "move" } else { "copy" },
+            format!("{verb} {} {} to “{}”", done, items_word(done), finder_core::pathutil::basename(&normalize_path(&dest_dir).unwrap_or(dest_dir.clone()))),
+            serde_json::json!({ "results": res.results, "destDir": dest_dir, "mode": mode }),
+        );
+        Ok(res)
     })
     .await
 }
@@ -279,7 +321,10 @@ async fn api_move_back(
     pairs: Vec<fsops::MoveBackPair>,
 ) -> Result<MoveBackResult, String> {
     run_locked(state.inner(), move |st| {
-        fsops::move_back(&pairs, st.data_dir())
+        let res = fsops::move_back(&pairs, st.data_dir())?;
+        let n = res.results.len();
+        note(st, "move-back", format!("Moved back {} {}", n, items_word(n)), serde_json::json!({ "results": res.results }));
+        Ok(res)
     })
     .await
 }
@@ -296,7 +341,10 @@ async fn api_trash(
         _ => path.into_iter().collect(),
     };
     run_locked(state.inner(), move |st| {
-        trash::trash_items(st.data_dir(), &home_string(), &list)
+        let res = trash::trash_items(st.data_dir(), &home_string(), &list)?;
+        let n = res.entries.len();
+        note(st, "trash", format!("Moved {n} {} to Trash", items_word(n)), serde_json::json!({ "entries": res.entries }));
+        Ok(res)
     })
     .await
 }
@@ -308,7 +356,10 @@ async fn api_restore(
     ids: Vec<String>,
 ) -> Result<RestoreResult, String> {
     run_locked(state.inner(), move |st| {
-        trash::restore(st.data_dir(), &home_string(), &ids)
+        let res = trash::restore(st.data_dir(), &home_string(), &ids)?;
+        let n = res.restored.len();
+        note(st, "restore", format!("Put back {n} {}", items_word(n)), serde_json::json!({ "restored": res.restored }));
+        Ok(res)
     })
     .await
 }
@@ -321,6 +372,8 @@ async fn api_trash_delete(
 ) -> Result<OkResult, String> {
     run_locked(state.inner(), move |st| {
         trash::delete_permanent(st.data_dir(), &ids)?;
+        let n = ids.len();
+        note(st, "delete", format!("Deleted {n} {} permanently", items_word(n)), serde_json::json!({ "ids": ids }));
         Ok(OkResult { ok: true })
     })
     .await
@@ -331,6 +384,7 @@ async fn api_trash_delete(
 async fn api_trash_empty(state: State<'_, AppState>) -> Result<OkResult, String> {
     run_locked(state.inner(), move |st| {
         trash::empty_trash(st.data_dir())?;
+        note(st, "empty-trash", "Emptied the Trash", serde_json::json!({}));
         Ok(OkResult { ok: true })
     })
     .await
@@ -352,6 +406,13 @@ async fn api_set_tags(
     let add = add.unwrap_or(true);
     run_locked(state.inner(), move |st| {
         let map = tags::set_tags(st.data_dir(), &list, &tag, add)?;
+        let n = list.len();
+        note(
+            st,
+            "tags",
+            format!("{} tag “{tag}” {} on {n} {}", if add { "Added" } else { "Removed" }, if add { "+" } else { "-" }, items_word(n)),
+            serde_json::json!({ "paths": list, "tag": tag, "add": add }),
+        );
         Ok(TagsResult { tags: map })
     })
     .await
@@ -430,6 +491,52 @@ async fn api_watch(
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 后台任务队列 + 操作日志（Phase 3）                                    */
+/* ------------------------------------------------------------------ */
+
+/// 启动一个后台任务；`kind` ∈ `paste` / `trash` / `trash_delete` / `trash_empty`，返回 `{ id }`。
+/// 之后通过 `finder-job` 事件或 `api_job_get` 查进度/结果，`api_job_cancel` 取消。
+#[tauri::command]
+async fn api_job_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let st = state.inner().clone();
+    let id = st
+        .jobs
+        .start(app, st.data_dir.clone(), st.mutation.clone(), home_string(), kind, payload)?;
+    Ok(serde_json::json!({ "id": id }))
+}
+
+#[tauri::command]
+fn api_job_get(state: State<'_, AppState>, id: String) -> Result<jobs::JobInfo, String> {
+    state
+        .jobs
+        .get(&id)
+        .ok_or_else(|| "The task can’t be found.".to_string())
+}
+
+#[tauri::command]
+fn api_job_cancel(state: State<'_, AppState>, id: String) -> Result<OkResult, String> {
+    state.jobs.cancel(&id)?;
+    Ok(OkResult { ok: true })
+}
+
+#[tauri::command]
+fn api_job_list(state: State<'_, AppState>) -> Result<Vec<jobs::JobInfo>, String> {
+    Ok(state.jobs.list())
+}
+
+/// 操作日志（新 → 旧，最多 300 条）。
+#[tauri::command]
+async fn api_journal(state: State<'_, AppState>) -> Result<Vec<finder_core::journal::JournalEntry>, String> {
+    let st = state.inner().clone();
+    kernel(move || Ok(finder_core::journal::load_journal(st.data_dir()))).await
+}
+
 /// 启动 Tauri 应用。
 pub fn run() {
     tauri::Builder::default()
@@ -456,7 +563,12 @@ pub fn run() {
             api_set_tags,
             api_open,
             api_reveal,
-            api_watch
+            api_watch,
+            api_job_start,
+            api_job_get,
+            api_job_cancel,
+            api_job_list,
+            api_journal
         ])
         .run(tauri::generate_context!("../../tauri.conf.json"))
         .expect("error while running Expl");

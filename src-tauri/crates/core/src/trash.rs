@@ -25,14 +25,14 @@ pub fn trash_index_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TRASH_INDEX_NAME)
 }
 
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
 }
 
-fn make_id() -> String {
+pub(crate) fn make_id() -> String {
     let ms = now_ms() as u64;
     let counter = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = SystemTime::now()
