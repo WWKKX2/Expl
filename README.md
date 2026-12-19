@@ -1,4 +1,9 @@
-# Finder — 仿 macOS Finder 的本地文件管理器
+# Expl — 仿 macOS Finder 的本地文件管理器
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#快速开始tauri-2-桌面版)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](src-tauri/Cargo.toml)
 
 一个在浏览器中运行、外观高度还原 macOS Finder 的本地文件管理器。它真实读写本机文件系统，复刻了 Finder 的窗口结构、侧边栏、工具栏、四种视图、交通灯窗口控件、菜单栏、Dock、快速查看、显示简介、设置面板与明暗主题。
 
@@ -140,25 +145,34 @@ macOS 快捷键标签（`⌘`）保留用于还原视觉；在 Windows / Linux �
 
 ```text
 .
-├─ server.js                  # 本地 HTTP 服务与全部文件系统 API（约 1,500 行）
+├─ server.js                  # 零依赖 Node HTTP 服务（浏览器回退版 / 开发调试用）
 ├─ package.json               # 仅脚本与元数据，无 dependencies
-├─ public/
+├─ src-tauri/                 # Tauri 2 桌面版（Rust workspace，版本 0.2.0）
+│  ├─ Cargo.toml              # workspace：crates/core · crates/platform · crates/app
+│  ├─ tauri.conf.json         # 窗口、安全、资源与 NSIS 打包配置
+│  ├─ capabilities/           # Tauri 权限清单
+│  ├─ icons/                  # 全平台应用图标
+│  ├─ src/main.rs             # 可执行入口（expl）
+│  └─ crates/
+│     ├─ core/                # finder-core：文件操作、任务队列、回收站、标签、操作日志
+│     ├─ platform/            # finder-platform：卷/已知文件夹/Shell 集成/窗口状态等系统能力
+│     └─ app/                 # finder-app：Tauri commands、后台任务、文件监听、窗口状态
+├─ public/                    # 前端（桌面版直接内嵌，无构建步骤）
 │  ├─ index.html              # 应用外壳：桌面、菜单栏、窗口、Dock、根节点
 │  ├─ styles.css              # 汇总导入四个样式文件
-│  ├─ css/
-│  │  ├─ base.css             # 主题变量、菜单栏、控制中心、基础控件
-│  │  ├─ window.css           # 窗口、交通灯、侧边栏、工具栏、路径栏、Dock
-│  │  ├─ views.css            # 图标/列表/列/画廊视图、轻提示、拖拽态
-│  │  └─ overlays.css         # 弹窗、右键菜单、快速查看、简介、设置、关于
+│  ├─ css/                    # base.css · window.css · views.css · overlays.css
 │  ├─ js/
-│  │  ├─ app.js               # 应用逻辑（约 4,000 行）
-│  │  └─ icons.js             # SVG 图标雪碧图与图标选择逻辑
-│  └─ fonts/inter-var.woff2   # 界面字体（离线可用）
+│  │  ├─ app.js               # 应用逻辑（状态、传输层、视图、操作、快速查看、任务）
+│  │  └─ icons.js             # 内联 SVG 图标库
+│  ├─ fonts/inter-var.woff2   # 界面字体（离线可用）
+│  └─ vendor/                 # 离线第三方库：pdf.js、mammoth.js（Quick Look 用）
 ├─ demo-folder/               # 体验用示例目录（文档、图片、嵌套工程文件夹）
-├─ docs/
-│  ├─ rust-tauri.md           # Rust 适配性评估、环境配置、依赖与资源估算
-│  └─ screenshots/            # README 预览图
-└─ README.md
+├─ scripts/                   # 云主机环境恢复脚本、图标生成脚本
+├─ docs/                      # 各阶段报告、rust-tauri 评估、screenshots/ 截图
+├─ .github/workflows/ci.yml   # CI：前端语法检查 + finder-core/platform 单测
+├─ LICENSE                    # MIT
+├─ README.md
+└─ STATUS.md                  # 项目状态与交接文档（最新进度以此为准）
 ```
 
 ### 前端设计要点
@@ -250,23 +264,24 @@ Rust 方案为工程估算，需以目标机器实测为准：
 
 开发过程中使用 Playwright 对真实浏览器做了自动化回归，共 55 项断言全部通过，覆盖：新建/行内重命名/复制副本、复制粘贴、剪切粘贴与撤销、拖拽移动、键盘导航与范围选择、四视图切换与列视图展开、标签添加/移除与标签视图过滤、隐藏文件、搜索、侧边栏显隐与拖拽调宽、设置与主题切换、Apple 菜单与控制中心、快速查看（文本/图片）、回收站移入/放回/清空及磁盘一致性、窗口最小化/缩放/关闭/恢复等；另检查了 1440×900、1280×720、1024×640、860×600 四档布局无横向溢出。
 
-已知限制：
+已知限制（当前 v0.2.0 桌面版）：
 
-- 应用内废纸篓是独立目录，不会出现在 Windows 回收站或 macOS 废纸篓中；清空后不可通过系统回收站恢复。
-- 没有常驻文件系统监听（`notify`/FSEvents）；外部改动在窗口重新获得焦点或执行操作后刷新。
-- 图标/列表视图未做虚拟滚动，单目录超过约 5,000 项时渲染会变慢；搜索上限为 200 条结果 / 3.5 秒。
-- 单窗口；不支持多标签页、iCloud、AirDrop、网络共享、压缩/解压、权限编辑。
-- 快速查看依赖浏览器内置解码能力：HEIC/RAW 等格式可能无法预览，音频/视频支持取决于浏览器编解码器。
-- 界面文案为英文以贴近原版 Finder；Windows/Linux 上快捷键提示仍显示 `⌘`，但实际同时支持 `Ctrl`。
-- 当前没有原生安装包；需要独立桌面应用时按 `docs/rust-tauri.md` 迁移到 Tauri 2。
+- 未做代码签名：首次运行 exe 或 NSIS 安装包可能触发 SmartScreen 提示；仅提供 NSIS 安装包，未做 MSI。
+- 仅面向 Windows 10/11（x64）；macOS / Linux 未发布桌面安装包。
+- 应用内废纸篓是独立目录（`FINDER_DATA_DIR/Trash`），不是 Windows 回收站；清空后不可通过系统回收站恢复。
+- 写操作持全局锁串行排队；`api_list` 一次返回完整目录，无分页；搜索上限为 9000 个条目 / 200 条结果 / 3.5 秒 / 深度 9。
+- 暂不支持从系统资源管理器拖入（系统拖放已禁用以保证应用内 HTML5 拖拽）；单窗口，不支持多标签页、网络共享、压缩/解压、权限编辑。
+- WebView2 透明窗口下 CSS `backdrop-filter` 无法模糊真实桌面，Liquid Glass 材质以高不透明度底色、折射边线与高光实现。
+- 界面文案为英文以贴近原版 Finder；Windows 上快捷键提示仍显示 `⌘`，实际同时支持 `Ctrl`。
+- `docs/phase*-report.md` 为历史阶段报告，可能落后于当前实现；最新状态以 [STATUS.md](STATUS.md) 为准。
 
 ## 后续路线
 
-1. 用 Tauri 2 封装：复用 `public/`，将 `/api/*` 替换为 Rust commands，实现无边框/原生交通灯与安装包签名。
-2. 列表/图标视图虚拟化，配合 Rust 侧并行搜索与缩略图缓存，支撑 10 万级目录。
-3. `notify` 文件监听，实现 Finder 式实时更新。
-4. 原生 Quick Look / 缩略图解码、标签拖放、多窗口与标签页。
+1. 代码签名 / MSI 安装包。
+2. 搜索索引 `indexd`、目录列举分页 / 渐进更新。
+3. 从系统资源管理器拖入、Shell 图标与右键菜单集成。
+4. 原生 Windows Acrylic/Mica 与 Liquid Glass 叠加的真机实验。
 
 ## License
 
-MIT
+本项目以 [MIT License](LICENSE) 发布。内置的第三方库（`public/vendor/pdfjs`、`public/vendor/mammoth.browser.min.js`）遵循其各自许可证。
