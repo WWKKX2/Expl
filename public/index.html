@@ -10,28 +10,13 @@
 </head>
 <body>
   <div id="desktop">
-    <div class="wallpaper" aria-hidden="true">
-      <div class="wp-glow wp-glow-1"></div>
-      <div class="wp-glow wp-glow-2"></div>
-      <div class="wp-glow wp-glow-3"></div>
-      <div class="wp-ribbon wp-ribbon-1"></div>
-      <div class="wp-ribbon wp-ribbon-2"></div>
-      <div class="wp-ribbon wp-ribbon-3"></div>
-      <div class="wp-vignette"></div>
-    </div>
-
-    <header class="menubar" id="menubar">
-      <nav class="menubar-left" id="menubarMenus" aria-label="Menu bar"></nav>
-      <div class="menubar-right" id="menubarStatus"></div>
-    </header>
-
     <section class="finder-window" id="finderWindow" aria-label="Finder window">
+      <div class="titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div class="traffic-lights" id="trafficLights">
         <button class="tl tl-close" data-tl="close" aria-label="Close window" title="Close"><span>×</span></button>
         <button class="tl tl-min" data-tl="min" aria-label="Minimize window" title="Minimize"><span>−</span></button>
         <button class="tl tl-zoom" data-tl="zoom" aria-label="Zoom window" title="Zoom"><span>+</span></button>
       </div>
-
       <aside class="sidebar" id="sidebar" aria-label="Sidebar">
         <div class="sidebar-scroll" id="sidebarContent"></div>
       </aside>
@@ -75,10 +60,6 @@
         </footer>
       </div>
     </section>
-
-    <footer class="dock-wrap" id="dockWrap">
-      <div class="dock" id="dock" aria-label="Dock"></div>
-    </footer>
 
     <div id="menuRoot"></div>
     <div id="overlayRoot"></div>

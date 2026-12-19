@@ -222,6 +222,7 @@ const state = {
   lastRefresh: 0,
   ui: { wifi: true, bluetooth: false },
   settings: null,
+  shellOverride: { supported: true, enabled: false, loading: true, busy: false, error: null, exePath: null, note: '' },
 };
 
 let refreshSeq = 0;
@@ -388,6 +389,8 @@ async function tauriApi(path, method, body) {
         case '/api/watch': return await call('api_watch', { path: b.path ?? null });
         case '/api/jobs/start': return await call('api_job_start', { kind: b.kind, payload: b.payload ?? {} });
         case '/api/jobs/cancel': return await call('api_job_cancel', { id: b.id });
+        case '/api/jobs/pause': return await call('api_job_pause', { id: b.id });
+        case '/api/jobs/resume': return await call('api_job_resume', { id: b.id });
         default: break;
       }
     }
@@ -458,6 +461,17 @@ function jobTitleFor(kind, payload) {
   }
 }
 
+function applyJobPaused(rec) {
+  if (!rec || !rec.el) return;
+  const paused = !!rec.paused;
+  rec.el.classList.toggle('paused', paused);
+  const btn = rec.el.querySelector('.job-pause');
+  if (btn) {
+    btn.textContent = paused ? 'Resume' : 'Pause';
+    btn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  }
+}
+
 function updateJobCard(info, title) {
   if (!info || !info.id) return null;
   let rec = jobCards.get(info.id);
@@ -466,24 +480,43 @@ function updateJobCard(info, title) {
     const el = document.createElement('div');
     el.className = 'job-card';
     el.dataset.jobId = info.id;
-    el.innerHTML = '<div class="job-head"><span class="job-title"></span><button class="job-cancel" type="button">Cancel</button></div>' +
+    el.innerHTML = '<div class="job-head"><span class="job-title"></span><span class="job-badge">Paused</span>' +
+      '<div class="job-actions"><button class="job-pause" type="button">Pause</button>' +
+      '<button class="job-cancel" type="button">Cancel</button></div></div>' +
       '<div class="job-bar"><div class="job-fill"></div></div>' +
       '<div class="job-meta"><span class="job-count"></span><span class="job-bytes"></span></div>' +
       '<div class="job-current"></div>';
     const jobId = info.id;
+    rec = { el, title: title || jobTitleFor(info.kind, null), paused: false, pauseBusy: false, cancelBusy: false };
+    const pauseBtn = el.querySelector('.job-pause');
+    pauseBtn.addEventListener('click', async () => {
+      if (rec.pauseBusy) return;
+      rec.pauseBusy = true;
+      pauseBtn.disabled = true;
+      const resume = rec.paused === true;
+      try {
+        await api(resume ? '/api/jobs/resume' : '/api/jobs/pause', { method: 'POST', body: { id: jobId } });
+        rec.paused = !resume;
+      } catch { /* 事件/轮询会同步权威状态 */ }
+      rec.pauseBusy = false;
+      if (rec.el && rec.el.isConnected) { pauseBtn.disabled = false; applyJobPaused(rec); }
+    });
     const btn = el.querySelector('.job-cancel');
     btn.addEventListener('click', async () => {
+      if (rec.cancelBusy) return;
+      rec.cancelBusy = true;
       btn.disabled = true;
       btn.textContent = 'Cancelling…';
       try { await api('/api/jobs/cancel', { method: 'POST', body: { id: jobId } }); }
-      catch { btn.disabled = false; btn.textContent = 'Cancel'; }
+      catch { rec.cancelBusy = false; btn.disabled = false; btn.textContent = 'Cancel'; }
     });
-    rec = { el, title: title || jobTitleFor(info.kind, null) };
     jobCards.set(info.id, rec);
     panel.appendChild(el);
   }
   const el = rec.el;
   el.querySelector('.job-title').textContent = rec.title;
+  rec.paused = !!info.paused;
+  applyJobPaused(rec);
   const frac = info.bytesTotal > 0 ? info.bytesDone / info.bytesTotal
     : (info.itemsTotal > 0 ? info.itemsDone / info.itemsTotal : -1);
   const fill = el.querySelector('.job-fill');
@@ -687,6 +720,7 @@ function buildMenuItems(items) {
 }
 
 function openMenuBar(id) {
+  if (!els.menubarMenus) return;
   const trigger = $(`.menu-trigger[data-menu="${id}"]`, els.menubarMenus);
   if (!trigger) return;
   const items = buildMenu(id);
@@ -871,6 +905,7 @@ const MENUBAR_DEFS = [
 ];
 
 function buildMenubar() {
+  if (!els.menubarMenus) return;
   els.menubarMenus.innerHTML = MENUBAR_DEFS.map((m) =>
     `<button class="menu-trigger${m.apple ? ' apple-btn' : ''}${m.bold ? ' bold' : ''}" type="button" data-menu="${m.id}" title="${m.apple ? 'Apple' : esc(m.label)}" aria-haspopup="true" aria-expanded="false">${m.apple ? appleLogo(15) : esc(m.label)}</button>`
   ).join('');
@@ -878,6 +913,7 @@ function buildMenubar() {
 }
 
 function buildMenubarStatus() {
+  if (!els.menubarStatus) return;
   els.menubarStatus.innerHTML = `
     <button class="status-btn" type="button" data-status="search" title="Spotlight Search" aria-label="Search">${glyph('search', 16)}</button>
     <span class="status-btn" data-status="battery" title="Battery"><svg class="battery-glyph" viewBox="0 0 30 16" aria-hidden="true"><use href="#g-battery"/></svg><span class="battery-pct" id="batteryPct">100%</span></span>
@@ -950,6 +986,7 @@ function trashDockIcon() {
 }
 
 function buildDock() {
+  if (!els.dock) return;
   let html = '';
   for (const app of DOCK_APPS) {
     const icon = app.id === 'calendar' ? calendarIcon() : appIcon(app.id, 52);
@@ -962,6 +999,7 @@ function buildDock() {
 }
 
 function updateDockState() {
+  if (!els.dock) return;
   const finder = $('[data-app="finder"]', els.dock);
   if (finder) finder.classList.toggle('running', state.windowState !== 'closed');
   const trash = $('[data-app="trash"]', els.dock);
@@ -985,6 +1023,7 @@ function updateDockState() {
 }
 
 function bounceDock(appId) {
+  if (!els.dock) return;
   const el = $(`[data-app="${appId}"]`, els.dock);
   if (!el) return;
   el.classList.remove('bounce');
@@ -1357,7 +1396,7 @@ function galleryPreviewHTML(item) {
 }
 
 function galleryStripItemHTML(item, sel) {
-  const selected = !!sel && sel.path === item.path;
+  const selected = state.selection.has(item.path);
   return `<div class="strip-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" role="button" ` +
     `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" draggable="true" title="${esc(item.name)}">` +
     `<span class="strip-thumb">${fileIcon(item, { size: 42, thumb: true })}</span>` +
@@ -1419,9 +1458,9 @@ function updateGalleryStage() {
   const sel = gallerySelectedItem();
   if (stage) stage.innerHTML = sel ? galleryPreviewHTML(sel) : '';
   if (sel && vList && vList.kind === 'gallery') virtualRevealPath(sel.path);
-  $$('.strip-item', view).forEach((el) => el.classList.toggle('selected', !!sel && el.dataset.path === sel.path));
+  $$('.strip-item', view).forEach((el) => el.classList.toggle('selected', state.selection.has(el.dataset.path)));
   if (sel) {
-    const stripEl = view.querySelector('.strip-item.selected');
+    const stripEl = [...view.querySelectorAll('.strip-item')].find((el) => el.dataset.path === sel.path);
     if (stripEl) stripEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   kickGalleryLoads();
@@ -2054,14 +2093,14 @@ async function navigate(target, { push = true, select = null } = {}) {
   await refresh({ keepSelection: false, pendingSelect: select });
 }
 
-async function applyHistoryLocation(loc) {
+async function applyHistoryLocation(loc, select = null) {
   const normalized = normalizeLocator(loc);
   if (!normalized) return;
   exitSearch({ silent: true });
   resetForLocation(normalized);
   updateChrome();
   updateSidebarActive();
-  await refresh({ keepSelection: false });
+  await refresh({ keepSelection: false, pendingSelect: select });
 }
 
 async function goBack() {
@@ -2611,7 +2650,7 @@ async function revealItem(item) {
 }
 
 function isPreviewable(item) {
-  return !!(item && !item.isDirectory && (item.isImage || item.isText || item.isPdf || item.isAudio || item.isVideo));
+  return !!(item && !item.isDirectory && (item.isImage || item.isText || item.isPdf || item.isAudio || item.isVideo || isDocxItem(item)));
 }
 
 async function openItem(item) {
@@ -3261,11 +3300,843 @@ async function openInfo(pathOrItem) {
 
 function qlFallbackHTML(item, note) {
   const meta = [item.kind || (item.isDirectory ? 'Folder' : 'Document'), item.isDirectory ? '' : formatBytes(item.size)].filter(Boolean).join(' — ');
-  return `<div class="ql-fallback">${fileIcon(item, { size: 156 })}` +
+  return `<div class="ql-fallback">${fileIcon(item, { size: 148 })}` +
     `<div class="ql-name">${esc(item.name)}</div>` +
     `<div class="ql-kind">${esc(meta)}</div>` +
     `${note ? `<div class="ql-meta">${esc(note)}</div>` : ''}` +
     `<button class="ql-open-btn" type="button" data-ql="open2">Open with Default App</button></div>`;
+}
+
+function itemExt(item) {
+  if (!item) return '';
+  const e = item.ext || (item.name && item.name.includes('.') ? item.name.split('.').pop() : '');
+  return String(e || '').toLowerCase().replace(/^\./, '');
+}
+function isMarkdownItem(item) { return ['md', 'markdown', 'mdown', 'mkd'].includes(itemExt(item)); }
+function isDocxItem(item) { return itemExt(item) === 'docx'; }
+function isCsvItem(item) { return ['csv', 'tsv'].includes(itemExt(item)); }
+
+/* ------------------------------------------------------------------ */
+/* Enhanced Quick Look: Markdown                                       */
+/* ------------------------------------------------------------------ */
+
+function resolveRelativePath(baseFile, rel) {
+  let r = String(rel || '').replace(/\\/g, '/');
+  if (!r) return baseFile;
+  const isWin = /^[A-Za-z]:[\\/]/.test(baseFile) || baseFile.includes('\\');
+  const sep = isWin ? '\\' : '/';
+  if (/^[A-Za-z]:[\\/]/.test(r) || r.startsWith('/')) {
+    return isWin ? r.replace(/\//g, '\\') : r;
+  }
+  const parts = String(baseFile).split(/[\\/]/);
+  parts.pop();
+  for (const seg of r.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (parts.length > 1) parts.pop(); continue; }
+    parts.push(seg);
+  }
+  return parts.join(sep);
+}
+
+function mdImageSrc(raw, item) {
+  const u = String(raw || '').trim();
+  if (!u) return '';
+  if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml);/i.test(u)) return u;
+  if (/^https?:\/\//i.test(u)) return u;
+  if (/^(javascript|vbscript|file):/i.test(u)) return '';
+  const clean = u.split(/[?#]/)[0];
+  return rawUrl({ path: resolveRelativePath(item.path, clean), mtime: item.mtime || 0 });
+}
+
+function sanitizeLinkUrl(raw) {
+  const u = String(raw || '').trim();
+  if (!u) return '';
+  if (/^#/.test(u)) return u;
+  if (/^(https?:|mailto:)/i.test(u)) return u;
+  return '';
+}
+
+function parseMdLink(src, start) {
+  if (src[start] !== '[') return null;
+  let depth = 0;
+  let i = start;
+  for (; i < src.length; i++) {
+    const c = src[i];
+    if (c === '\\') { i++; continue; }
+    if (c === '[') depth++;
+    else if (c === ']') { depth--; if (depth === 0) break; }
+  }
+  if (depth !== 0 || src[i + 1] !== '(') return null;
+  const label = src.slice(start + 1, i);
+  let j = i + 2;
+  while (j < src.length && /\s/.test(src[j])) j++;
+  let url = '';
+  if (src[j] === '<') {
+    const end = src.indexOf('>', j + 1);
+    if (end === -1) return null;
+    url = src.slice(j + 1, end);
+    j = end + 1;
+  } else {
+    let pdepth = 0;
+    const s = j;
+    for (; j < src.length; j++) {
+      const c = src[j];
+      if (c === '\\') { j++; continue; }
+      if (c === '(') pdepth++;
+      else if (c === ')') { if (pdepth === 0) break; pdepth--; }
+      else if (/\s/.test(c) && pdepth === 0) break;
+    }
+    url = src.slice(s, j);
+  }
+  while (j < src.length && /\s/.test(src[j])) j++;
+  if (j < src.length && (src[j] === '"' || src[j] === "'")) {
+    const q = src[j];
+    const end = src.indexOf(q, j + 1);
+    if (end !== -1) j = end + 1;
+    while (j < src.length && /\s/.test(src[j])) j++;
+  }
+  if (src[j] !== ')') return null;
+  return { text: label, url: url.replace(/\\([()\\])/g, '$1'), end: j + 1 };
+}
+
+function renderMdInline(src, ctx) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  const special = /[\\`!\[<*_~]/;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\\' && i + 1 < n && /[\\`*_{}\[\]()#+\-.!>~|]/.test(src[i + 1])) {
+      out += esc(src[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let ticks = 0;
+      while (src[i + ticks] === '`') ticks++;
+      const close = src.indexOf('`'.repeat(ticks), i + ticks);
+      if (close !== -1) {
+        let code = src.slice(i + ticks, close);
+        if (code.length > 1 && code.startsWith(' ') && code.endsWith(' ') && code.trim()) code = code.slice(1, -1);
+        out += `<code class="md-inline-code">${esc(code)}</code>`;
+        i = close + ticks;
+        continue;
+      }
+    }
+    if (ch === '!' && src[i + 1] === '[') {
+      const link = parseMdLink(src, i + 1);
+      if (link) {
+        const s = mdImageSrc(link.url, ctx.item);
+        if (s) out += `<img class="md-image" src="${esc(s)}" alt="${esc(link.text)}" loading="lazy">`;
+        else out += esc(link.text);
+        i = link.end;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      const link = parseMdLink(src, i);
+      if (link) {
+        const href = sanitizeLinkUrl(link.url);
+        const inner = renderMdInline(link.text, ctx);
+        if (href && href.startsWith('#')) out += `<a class="md-link" href="${esc(href)}">${inner}</a>`;
+        else if (href) out += `<a class="md-link" href="${esc(href)}" data-ql-link="${esc(href)}" title="本机预览不会直接跳转，点击复制链接">${inner}</a>`;
+        else out += inner;
+        i = link.end;
+        continue;
+      }
+    }
+    if (ch === '<') {
+      const auto = /^<((?:https?:\/\/|mailto:)[^>\s]+)>/i.exec(src.slice(i));
+      if (auto) {
+        const href = sanitizeLinkUrl(auto[1]);
+        if (href) out += `<a class="md-link" href="${esc(href)}" data-ql-link="${esc(href)}" title="本机预览不会直接跳转，点击复制链接">${esc(auto[1])}</a>`;
+        i += auto[0].length;
+        continue;
+      }
+    }
+    if (ch === '*' || ch === '_') {
+      const dbl = src.slice(i, i + 2) === ch + ch;
+      if (dbl) {
+        const close = src.indexOf(ch + ch, i + 2);
+        if (close > i + 2) {
+          out += `<strong>${renderMdInline(src.slice(i + 2, close), ctx)}</strong>`;
+          i = close + 2;
+          continue;
+        }
+      }
+      const prev = i > 0 ? src[i - 1] : '';
+      if (ch === '_' && /[A-Za-z0-9]/.test(prev)) { out += esc(ch); i++; continue; }
+      const close = src.indexOf(ch, i + 1);
+      if (close > i + 1 && src[close + 1] !== ch) {
+        out += `<em>${renderMdInline(src.slice(i + 1, close), ctx)}</em>`;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '~' && src[i + 1] === '~') {
+      const close = src.indexOf('~~', i + 2);
+      if (close > i + 2) {
+        out += `<del>${renderMdInline(src.slice(i + 2, close), ctx)}</del>`;
+        i = close + 2;
+        continue;
+      }
+    }
+    if (ch === '\n') { out += '<br>'; i++; continue; }
+    const next = src.slice(i + 1).search(special);
+    if (next === -1) { out += esc(src.slice(i)); break; }
+    if (next === 0) { out += esc(ch); i++; }
+    else { out += esc(src.slice(i, i + 1 + next)); i += 1 + next; }
+  }
+  return out;
+}
+
+function mdListMarker(line) {
+  const m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+  if (!m) return null;
+  return {
+    indent: m[1].replace(/\t/g, '    ').length,
+    ordered: /\d/.test(m[2]),
+    num: parseInt(m[2], 10) || 1,
+    content: m[3],
+  };
+}
+
+function splitMdRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\' && s[i + 1] === '|') { cur += '|'; i++; continue; }
+    if (c === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += c;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isMdTableSep(line) {
+  if (!line || !line.includes('-') || !line.includes('|')) return false;
+  const cells = splitMdRow(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function isMdBlockStart(line, next) {
+  if (!line.trim()) return true;
+  if (/^\s{0,3}(```+|~~~+)/.test(line)) return true;
+  if (/^\s{0,3}#{1,6}\s+/.test(line)) return true;
+  if (/^\s{0,3}>/.test(line)) return true;
+  if (/^\s{0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line)) return true;
+  if (mdListMarker(line)) return true;
+  if (line.includes('|') && next !== undefined && isMdTableSep(next)) return true;
+  return false;
+}
+
+function parseMdList(lines, start, baseIndent, ctx) {
+  const first = mdListMarker(lines[start]);
+  if (!first) return { html: '', next: start };
+  const ordered = first.ordered;
+  const items = [];
+  let current = null;
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const nxt = mdListMarker(lines[j] || '');
+      if (nxt && nxt.indent >= baseIndent && nxt.ordered === ordered) { i = j; continue; }
+      break;
+    }
+    const m = mdListMarker(line);
+    if (m && m.indent === baseIndent && m.ordered === ordered) {
+      if (current) items.push(current);
+      let content = m.content;
+      let task = null;
+      const tm = /^\[([ xX])\]\s+(.*)$/.exec(content);
+      if (tm) { task = tm[1].toLowerCase() === 'x'; content = tm[2]; }
+      current = { content, task, parts: [] };
+      i++;
+      continue;
+    }
+    if (m && m.indent > baseIndent && current) {
+      const sub = parseMdList(lines, i, m.indent, ctx);
+      if (sub.next > i) { current.parts.push({ type: 'nested', html: sub.html }); i = sub.next; continue; }
+    }
+    if (current && m && m.indent < baseIndent) break;
+    if (current && !m) {
+      const lead = line.match(/^\s*/)[0].replace(/\t/g, '    ').length;
+      if (lead > baseIndent || !mdListMarker(line)) {
+        current.parts.push({ type: 'text', text: line.trim() });
+        i++;
+        continue;
+      }
+    }
+    break;
+  }
+  if (current) items.push(current);
+  const tag = ordered ? 'ol' : 'ul';
+  let html = `<${tag}${ordered && first.num !== 1 ? ` start="${first.num}"` : ''}>`;
+  for (const it of items) {
+    let inner = renderMdInline(it.content, ctx);
+    let extra = '';
+    for (const part of it.parts) {
+      if (part.type === 'nested') extra += part.html;
+      else inner += (inner ? ' ' : '') + renderMdInline(part.text, ctx);
+    }
+    const cls = it.task !== null ? ' class="md-task-item"' : '';
+    const box = it.task !== null ? `<input type="checkbox" disabled${it.task ? ' checked' : ''} aria-label="task"> ` : '';
+    html += `<li${cls}>${box}<span>${inner}</span>${extra}</li>`;
+  }
+  html += `</${tag}>`;
+  return { html, next: i };
+}
+
+function renderMarkdown(md, item) {
+  const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+  const ctx = { item };
+  let html = '';
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const fence = /^\s{0,3}(```+|~~~+)\s*([^\s`]*)\s*$/.exec(line);
+    if (fence) {
+      const ch = fence[1][0];
+      const len = fence[1].length;
+      const lang = fence[2] || '';
+      const closeRe = new RegExp('^\\s{0,3}' + ch + '{' + len + ',}\\s*$');
+      i++;
+      const buf = [];
+      while (i < lines.length && !closeRe.test(lines[i])) { buf.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      html += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${esc(lang || 'code')}</span></div><pre><code>${esc(buf.join('\n'))}</code></pre></div>`;
+      continue;
+    }
+    const hm = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (hm) {
+      const lvl = hm[1].length;
+      html += `<h${lvl}>${renderMdInline(hm[2], ctx)}</h${lvl}>`;
+      i++;
+      continue;
+    }
+    if (i + 1 < lines.length && /^\s{0,3}(=+|-+)\s*$/.test(lines[i + 1]) && line.trim() && !isMdBlockStart(line, lines[i + 1])) {
+      const lvl = lines[i + 1].trim()[0] === '=' ? 1 : 2;
+      html += `<h${lvl}>${renderMdInline(line.trim(), ctx)}</h${lvl}>`;
+      i += 2;
+      continue;
+    }
+    if (/^\s{0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line)) { html += '<hr>'; i++; continue; }
+    if (/^\s{0,3}>/.test(line)) {
+      const q = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) {
+        q.push(lines[i].replace(/^\s{0,3}> ?/, ''));
+        i++;
+      }
+      html += `<blockquote>${renderMarkdown(q.join('\n'), item)}</blockquote>`;
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && isMdTableSep(lines[i + 1])) {
+      const head = splitMdRow(line);
+      const align = splitMdRow(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''));
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) { rows.push(splitMdRow(lines[i])); i++; }
+      const cell = (tag, text, idx) => `<${tag}${align[idx] ? ` style="text-align:${align[idx]}"` : ''}>${renderMdInline(text || '', ctx)}</${tag}>`;
+      html += `<div class="md-table-wrap"><table><thead><tr>${head.map((c, idx) => cell('th', c, idx)).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${head.map((_, idx) => cell('td', r[idx] || '', idx)).join('')}</tr>`).join('')}</tbody></table></div>`;
+      continue;
+    }
+    if (mdListMarker(line)) {
+      const res = parseMdList(lines, i, mdListMarker(line).indent, ctx);
+      html += res.html;
+      i = res.next;
+      continue;
+    }
+    const p = [];
+    while (i < lines.length && lines[i].trim() && !isMdBlockStart(lines[i], lines[i + 1])) { p.push(lines[i].trim()); i++; }
+    if (p.length) html += `<p>${renderMdInline(p.join(' '), ctx)}</p>`;
+    else { i++; }
+  }
+  return html;
+}
+
+/* ------------------------------------------------------------------ */
+/* Enhanced Quick Look: DOCX (Mammoth in browser)                      */
+/* ------------------------------------------------------------------ */
+
+let mammothLoadingPromise = null;
+function ensureMammoth() {
+  if (window.mammoth) return Promise.resolve(window.mammoth);
+  if (!mammothLoadingPromise) {
+    mammothLoadingPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = '/vendor/mammoth.browser.min.js';
+      s.async = true;
+      s.onload = () => {
+        if (window.mammoth) resolve(window.mammoth);
+        else { mammothLoadingPromise = null; reject(new Error('The Word document engine failed to load.')); }
+      };
+      s.onerror = () => { mammothLoadingPromise = null; reject(new Error('The Word document engine failed to load.')); };
+      document.head.appendChild(s);
+    });
+  }
+  return mammothLoadingPromise;
+}
+
+function sanitizeHtmlFragment(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = String(html || '');
+  tpl.content.querySelectorAll('script,style,iframe,object,embed,link,meta,base,form,input,button,textarea,select').forEach((n) => n.remove());
+  tpl.content.querySelectorAll('*').forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') el.removeAttribute(attr.name);
+      else if ((name === 'href' || name === 'src' || name === 'xlink:href') && /^\s*(javascript|vbscript|file):/i.test(attr.value)) el.removeAttribute(attr.name);
+    }
+    if (el.tagName === 'A' && el.hasAttribute('href')) el.setAttribute('data-ql-link', el.getAttribute('href'));
+  });
+  return tpl.innerHTML;
+}
+
+async function renderDocxPreview(body, item, ql, token, setSubtitle) {
+  body.classList.add('is-doc');
+  body.innerHTML = `<div class="ql-paper"><div class="ql-docx-loading"><div class="ql-loading"></div><span>Opening Word document…</span></div></div>`;
+  let resp;
+  try { resp = await fetch(rawUrl(item)); } catch { throw new Error('The document couldn’t be read.'); }
+  if (!resp.ok) throw new Error('The document couldn’t be read.');
+  const buf = await resp.arrayBuffer();
+  if (token !== ql.token) return;
+  const mammoth = await ensureMammoth();
+  if (token !== ql.token) return;
+  const result = await mammoth.convertToHtml({ arrayBuffer: buf }, {
+    styleMap: [
+      "p[style-name='Title'] => h1.ql-doc-title:fresh",
+      "p[style-name='Subtitle'] => p.ql-doc-subtitle:fresh",
+    ],
+  });
+  if (token !== ql.token) return;
+  const clean = sanitizeHtmlFragment(result.value || '');
+  if (!clean.trim()) { ql.showFallback('This Word document doesn’t contain readable content.'); return; }
+  body.innerHTML = `<div class="ql-paper"><article class="ql-prose ql-docx">${clean}</article></div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Enhanced Quick Look: PDF (PDF.js canvas viewer)                     */
+/* ------------------------------------------------------------------ */
+
+let pdfjsLoadingPromise = null;
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (!pdfjsLoadingPromise) {
+    pdfjsLoadingPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = '/vendor/pdfjs/legacy/pdf.min.js';
+      s.async = true;
+      s.onload = () => {
+        if (!window.pdfjsLib) { pdfjsLoadingPromise = null; reject(new Error('The PDF engine failed to load.')); return; }
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/legacy/pdf.worker.min.js';
+        resolve(window.pdfjsLib);
+      };
+      s.onerror = () => { pdfjsLoadingPromise = null; reject(new Error('The PDF engine failed to load.')); };
+      document.head.appendChild(s);
+    });
+  }
+  return pdfjsLoadingPromise;
+}
+
+async function renderPdfPreview(body, item, ql, token, setSubtitle) {
+  body.classList.add('is-pdf');
+  body.innerHTML = `<div class="ql-pdf-shell">
+    <div class="ql-pdf-toolbar">
+      <button class="ql-pdf-btn" type="button" data-pdf="out" title="Zoom out">−</button>
+      <span class="ql-pdf-zoom">100%</span>
+      <button class="ql-pdf-btn" type="button" data-pdf="in" title="Zoom in">+</button>
+      <button class="ql-pdf-btn ql-pdf-fit" type="button" data-pdf="fit">Fit width</button>
+      <span class="ql-pdf-count">Loading PDF…</span>
+    </div>
+    <div class="ql-pdf-scroll"><div class="ql-loading ql-pdf-loading"></div></div>
+  </div>`;
+  const shell = body.querySelector('.ql-pdf-shell');
+  const scroll = body.querySelector('.ql-pdf-scroll');
+  const countEl = body.querySelector('.ql-pdf-count');
+  const zoomEl = body.querySelector('.ql-pdf-zoom');
+  const docState = {
+    destroyed: false, loadingTask: null, doc: null, obs: null,
+    scale: 1, fitScale: 1, pages: [], token,
+  };
+  const cleanup = () => {
+    docState.destroyed = true;
+    if (docState.obs) { try { docState.obs.disconnect(); } catch { /* ignore */ } docState.obs = null; }
+    if (docState.doc) { try { docState.doc.destroy(); } catch { /* ignore */ } docState.doc = null; }
+    else if (docState.loadingTask) { try { docState.loadingTask.destroy(); } catch { /* ignore */ } }
+    docState.loadingTask = null;
+    docState.pages = [];
+  };
+  ql.cleanupFns.push(cleanup);
+
+  const pdfjs = await loadPdfJs();
+  if (docState.destroyed || token !== ql.token) return;
+  docState.loadingTask = pdfjs.getDocument({
+    url: rawUrl(item),
+    cMapUrl: '/vendor/pdfjs/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+  });
+  const pdf = await docState.loadingTask.promise;
+  if (docState.destroyed || token !== ql.token) { try { pdf.destroy(); } catch { /* ignore */ } return; }
+  docState.doc = pdf;
+  const totalPages = pdf.numPages;
+  const maxPages = 150;
+  const shownPages = Math.min(totalPages, maxPages);
+  countEl.textContent = `${totalPages} ${totalPages === 1 ? 'page' : 'pages'}`;
+  setSubtitle(`${item.kind || 'PDF document'} · ${plural(totalPages, 'page')} · ${formatBytes(item.size)}`);
+
+  const page1 = await pdf.getPage(1);
+  if (docState.destroyed || token !== ql.token) return;
+  const baseVp1 = page1.getViewport({ scale: 1 });
+  const fitForWidth = () => {
+    const available = Math.max(220, scroll.clientWidth - 48);
+    return clamp(available / baseVp1.width, 0.35, 2.6);
+  };
+  docState.fitScale = fitForWidth();
+  docState.scale = docState.fitScale;
+
+  const frag = document.createDocumentFragment();
+  for (let n = 1; n <= shownPages; n++) {
+    const page = n === 1 ? page1 : await pdf.getPage(n);
+    if (docState.destroyed || token !== ql.token) return;
+    const vp = page.getViewport({ scale: 1 });
+    const wrap = document.createElement('div');
+    wrap.className = 'ql-pdf-page is-loading';
+    wrap.dataset.page = String(n);
+    const badge = document.createElement('span');
+    badge.className = 'ql-pdf-page-badge';
+    badge.textContent = `${n} / ${totalPages}`;
+    const canvas = document.createElement('canvas');
+    wrap.append(canvas, badge);
+    frag.appendChild(wrap);
+    docState.pages.push({ num: n, page, wrap, canvas, renderedScale: null, busy: false, baseW: vp.width, baseH: vp.height });
+  }
+  scroll.innerHTML = '';
+  scroll.appendChild(frag);
+  if (totalPages > shownPages) {
+    const note = document.createElement('div');
+    note.className = 'ql-pdf-more';
+    note.innerHTML = `Showing the first ${shownPages} of ${totalPages} pages. <button type="button" class="ql-pdf-open-more">Open with Default App</button> to view the full document.`;
+    note.querySelector('.ql-pdf-open-more').addEventListener('click', () => {
+      closeQuickLook();
+      openWithDefault(item);
+    });
+    scroll.appendChild(note);
+  }
+
+  const applySizes = () => {
+    for (const e of docState.pages) {
+      const w = e.baseW * docState.scale;
+      const h = e.baseH * docState.scale;
+      e.wrap.style.width = `${w}px`;
+      e.wrap.style.height = `${h}px`;
+      e.canvas.style.width = `${w}px`;
+      e.canvas.style.height = `${h}px`;
+    }
+  };
+  const updateZoom = () => { zoomEl.textContent = `${Math.round((docState.scale / docState.fitScale) * 100)}%`; };
+  const renderEntry = async (e) => {
+    if (docState.destroyed || e.busy || e.renderedScale === docState.scale) return;
+    e.busy = true;
+    try {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const viewport = e.page.getViewport({ scale: docState.scale * dpr });
+      const c = e.canvas;
+      c.width = Math.max(1, Math.round(viewport.width));
+      c.height = Math.max(1, Math.round(viewport.height));
+      c.style.width = `${e.baseW * docState.scale}px`;
+      c.style.height = `${e.baseH * docState.scale}px`;
+      const ctx = c.getContext('2d', { alpha: false });
+      if (!ctx) return;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      await e.page.render({ canvasContext: ctx, viewport }).promise;
+      if (docState.destroyed) return;
+      e.renderedScale = docState.scale;
+      e.wrap.classList.remove('is-loading');
+    } catch (err) {
+      if (!docState.destroyed) e.wrap.classList.add('is-error');
+    } finally {
+      e.busy = false;
+    }
+  };
+  const renderVisible = () => {
+    const sr = scroll.getBoundingClientRect();
+    for (const e of docState.pages) {
+      if (e.busy) continue;
+      const r = e.wrap.getBoundingClientRect();
+      if (r.bottom >= sr.top - 420 && r.top <= sr.bottom + 420) renderEntry(e);
+    }
+  };
+  applySizes();
+  updateZoom();
+  docState.obs = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      const idx = Number(en.target.dataset.page) - 1;
+      const e = docState.pages[idx];
+      if (e) renderEntry(e);
+    }
+  }, { root: scroll, rootMargin: '480px 0px' });
+  docState.pages.forEach((e) => docState.obs.observe(e.wrap));
+
+  const setScale = (next) => {
+    docState.scale = clamp(next, 0.3, 3.2);
+    for (const e of docState.pages) { e.renderedScale = null; e.wrap.classList.add('is-loading'); }
+    applySizes();
+    updateZoom();
+    renderVisible();
+  };
+  shell.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-pdf]');
+    if (!btn) return;
+    const act = btn.dataset.pdf;
+    if (act === 'in') setScale(docState.scale * 1.16);
+    else if (act === 'out') setScale(docState.scale / 1.16);
+    else if (act === 'fit') { docState.fitScale = fitForWidth(); setScale(docState.fitScale); }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Enhanced Quick Look: image / video / audio / text / CSV             */
+/* ------------------------------------------------------------------ */
+
+function renderImagePreview(body, item, ql, token, setSubtitle) {
+  body.classList.add('is-image');
+  body.innerHTML = `<div class="ql-image-stage">
+    <div class="ql-image-frame"><img class="ql-image" alt="${esc(item.name)}" draggable="false"></div>
+    <div class="ql-image-bar">
+      <span class="ql-image-dims">Loading image…</span>
+      <div class="ql-image-zoom" role="group" aria-label="Zoom">
+        <button type="button" data-img-zoom="out" title="Zoom out">−</button>
+        <span class="ql-image-zoom-label">100%</span>
+        <button type="button" data-img-zoom="in" title="Zoom in">+</button>
+        <button type="button" class="ql-img-fit" data-img-zoom="fit">Fit</button>
+      </div>
+    </div>
+  </div>`;
+  const stage = body.querySelector('.ql-image-stage');
+  const frame = body.querySelector('.ql-image-frame');
+  const img = body.querySelector('.ql-image');
+  const dims = body.querySelector('.ql-image-dims');
+  const zoomLabel = body.querySelector('.ql-image-zoom-label');
+  let naturalW = 0;
+  let naturalH = 0;
+  let scale = 1;
+  let fit = 1;
+  const apply = () => {
+    if (!naturalW) return;
+    img.style.width = `${Math.max(1, Math.round(naturalW * scale))}px`;
+    img.style.height = `${Math.max(1, Math.round(naturalH * scale))}px`;
+    zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  };
+  const computeFit = () => {
+    const fw = Math.max(120, frame.clientWidth - 38);
+    const fh = Math.max(120, frame.clientHeight - 38);
+    fit = Math.min(1, fw / naturalW, fh / naturalH);
+    scale = fit;
+    apply();
+  };
+  img.onload = () => {
+    if (ql.token !== token) return;
+    naturalW = img.naturalWidth || 1;
+    naturalH = img.naturalHeight || 1;
+    dims.textContent = `${naturalW} × ${naturalH} · ${formatBytes(item.size)}`;
+    setSubtitle(`${item.kind || 'Image'} · ${naturalW} × ${naturalH} · ${formatBytes(item.size)}`);
+    computeFit();
+  };
+  img.onerror = () => { if (ql.token === token) ql.showFallback('This image can’t be displayed.'); };
+  const ro = new ResizeObserver(() => { if (naturalW && Math.abs(scale - fit) < 0.015) computeFit(); });
+  ro.observe(frame);
+  ql.cleanupFns.push(() => ro.disconnect());
+  stage.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-img-zoom]');
+    if (!btn || !naturalW) return;
+    const act = btn.dataset.imgZoom;
+    if (act === 'in') scale = clamp(scale * 1.25, 0.1, 4);
+    else if (act === 'out') scale = clamp(scale / 1.25, 0.1, 4);
+    else computeFit();
+    apply();
+  });
+  img.src = rawUrl(item);
+}
+
+function formatDuration(sec) {
+  if (!isFinite(sec) || sec < 0) return '';
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function renderVideoPreview(body, item, ql, token, setSubtitle) {
+  body.classList.add('is-media', 'is-video');
+  body.innerHTML = `<div class="ql-video-stage">
+    <div class="ql-video-frame"><video controls playsinline preload="metadata" src="${esc(rawUrl(item))}"></video></div>
+    <div class="ql-media-meta">
+      <span class="ql-chip">${esc(item.kind || 'Video')}</span>
+      <span class="ql-chip">${esc(formatBytes(item.size))}</span>
+      <span class="ql-chip ql-chip-dim" hidden></span>
+      <span class="ql-chip ql-chip-dur" hidden></span>
+    </div>
+  </div>`;
+  const v = body.querySelector('video');
+  const dimEl = body.querySelector('.ql-chip-dim');
+  const durEl = body.querySelector('.ql-chip-dur');
+  v.addEventListener('error', () => {
+    if (token === ql.token) ql.showFallback('This video format can’t be played in preview. Open with Default App to play it.');
+  }, { once: true });
+  v.addEventListener('loadedmetadata', () => {
+    if (token !== ql.token) return;
+    let dimText = '';
+    if (v.videoWidth && v.videoHeight) {
+      dimText = `${v.videoWidth} × ${v.videoHeight}`;
+      dimEl.textContent = dimText;
+      dimEl.hidden = false;
+    }
+    let durText = '';
+    if (isFinite(v.duration)) {
+      durText = formatDuration(v.duration);
+      durEl.textContent = durText;
+      durEl.hidden = false;
+    }
+    setSubtitle([item.kind || 'Video', formatBytes(item.size), dimText, durText].filter(Boolean).join(' · '));
+  }, { once: true });
+}
+
+function renderAudioPreview(body, item, ql, token, setSubtitle) {
+  body.classList.add('is-media', 'is-audio');
+  body.innerHTML = `<div class="ql-audio-card">
+    <div class="ql-audio-cover">${fileIcon(item, { size: 112 })}<div class="ql-audio-waves" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+    <div class="ql-audio-info">
+      <div class="ql-name">${esc(item.name)}</div>
+      <div class="ql-kind">${esc(item.kind || 'Audio')} · ${esc(formatBytes(item.size))}</div>
+      <audio controls preload="metadata" src="${esc(rawUrl(item))}"></audio>
+      <div class="ql-media-meta">
+        <span class="ql-chip">${esc(item.kind || 'Audio')}</span>
+        <span class="ql-chip">${esc(formatBytes(item.size))}</span>
+        <span class="ql-chip ql-chip-dur" hidden></span>
+      </div>
+    </div>
+  </div>`;
+  const au = body.querySelector('audio');
+  const durEl = body.querySelector('.ql-chip-dur');
+  if (au) {
+    au.addEventListener('error', () => { if (token === ql.token) ql.showFallback('This audio file can’t be played.'); }, { once: true });
+    au.addEventListener('loadedmetadata', () => {
+      if (token !== ql.token || !isFinite(au.duration)) return;
+      const dur = formatDuration(au.duration);
+      durEl.textContent = dur;
+      durEl.hidden = false;
+      const kindEl = body.querySelector('.ql-kind');
+      if (kindEl) kindEl.textContent = `${item.kind || 'Audio'} · ${formatBytes(item.size)} · ${dur}`;
+      setSubtitle([item.kind || 'Audio', formatBytes(item.size), dur].filter(Boolean).join(' · '));
+    }, { once: true });
+  }
+}
+
+async function renderTextPreview(body, item, ql, token, setSubtitle) {
+  const res = await api(`/api/text?path=${encodeURIComponent(item.path)}&max=524288`);
+  if (ql.token !== token) return;
+  const ext = itemExt(item);
+  let text = res.text || '';
+  if (['json', 'jsonc'].includes(ext)) {
+    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* keep original */ }
+  }
+  const lineCount = text ? text.split('\n').length : 0;
+  const lang = (ext || 'text').toUpperCase();
+  body.className = 'quicklook-body is-doc';
+  body.innerHTML = `<div class="ql-code-card">
+    <div class="ql-code-head">
+      <span class="ql-code-lang">${esc(lang)}</span>
+      <span class="ql-code-stats">${lineCount ? plural(lineCount, 'line') : 'Empty'} · ${esc(formatBytes(res.size || item.size))}${res.truncated ? ' · Truncated' : ''}</span>
+    </div>
+    <pre class="ql-code"><code>${esc(text || ' ')}</code></pre>
+    ${res.truncated ? '<div class="ql-note">Showing the first part of this file. Open with Default App to view the rest.</div>' : ''}
+  </div>`;
+}
+
+function parseDelimitedText(text, delim) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQuote) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuote = false;
+      } else cell += c;
+    } else if (c === '"' && cell === '') {
+      inQuote = true;
+    } else if (c === delim) {
+      row.push(cell); cell = '';
+    } else if (c === '\n') {
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else if (c !== '\r') {
+      cell += c;
+    }
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+async function renderCsvPreview(body, item, ql, token, setSubtitle) {
+  const res = await api(`/api/text?path=${encodeURIComponent(item.path)}&max=524288`);
+  if (ql.token !== token) return;
+  const delim = itemExt(item) === 'tsv' ? '\t' : ',';
+  let rows = parseDelimitedText(res.text || '', delim).filter((r) => r.some((c) => c !== ''));
+  if (!rows.length) rows = [['']];
+  const maxRows = 600;
+  const totalRows = rows.length;
+  const shown = rows.slice(0, maxRows);
+  const header = shown[0] || [];
+  const bodyRows = shown.slice(1);
+  const cols = Math.max(...shown.map((r) => r.length));
+  body.className = 'quicklook-body is-doc';
+  const cellHtml = (tag, val) => `<${tag}>${esc(val == null ? '' : val)}</${tag}>`;
+  body.innerHTML = `<div class="ql-paper ql-sheet-paper">
+    <div class="ql-sheet-head"><span class="ql-sheet-title">${esc(item.name)}</span><span class="ql-sheet-stats">${plural(totalRows, 'row')} · ${plural(cols, 'column')} · ${esc(formatBytes(item.size))}</span></div>
+    <div class="ql-table-wrap"><table class="ql-table">
+      <thead><tr><th class="ql-row-index">#</th>${Array.from({ length: cols }, (_, idx) => cellHtml('th', header[idx] ?? '')).join('')}</tr></thead>
+      <tbody>${bodyRows.map((r, ri) => `<tr><td class="ql-row-index">${ri + 1}</td>${Array.from({ length: cols }, (_, idx) => cellHtml('td', r[idx] ?? '')).join('')}</tr>`).join('')}</tbody>
+    </table></div>
+    ${totalRows > maxRows || res.truncated ? `<div class="ql-note">${totalRows > maxRows ? `Showing the first ${maxRows} of ${totalRows} rows.` : 'Showing the first part of this file.'}</div>` : ''}
+  </div>`;
+}
+
+async function renderMarkdownPreview(body, item, ql, token, setSubtitle) {
+  const res = await api(`/api/text?path=${encodeURIComponent(item.path)}&max=524288`);
+  if (ql.token !== token) return;
+  const html = renderMarkdown(res.text || '', item);
+  body.className = 'quicklook-body is-doc';
+  body.innerHTML = `<div class="ql-paper"><article class="ql-prose ql-markdown">${html || '<p class="ql-empty-doc">This Markdown document is empty.</p>'}</article>${res.truncated ? '<div class="ql-note">Showing the first part of this document because it’s too large to display in full.</div>' : ''}</div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Quick Look shell                                                     */
+/* ------------------------------------------------------------------ */
+
+function runQuickLookCleanup(ql) {
+  if (!ql || !ql.cleanupFns) return;
+  for (const fn of ql.cleanupFns.splice(0)) {
+    try { fn(); } catch (err) { console.error(err); }
+  }
+}
+
+function setQuickLookSubtitle(ql, text) {
+  const sub = ql && ql.el && ql.el.querySelector('.ql-subtitle');
+  if (sub) sub.textContent = text || '';
 }
 
 function openQuickLook(item) {
@@ -3277,7 +4148,10 @@ function openQuickLook(item) {
   const layer = createOverlayLayer(`<div class="quicklook" role="dialog" aria-modal="true" aria-label="Quick Look">
     <div class="quicklook-bar">
       <button class="ql-close" type="button" aria-label="Close Quick Look" title="Close"><span>×</span></button>
-      <div class="ql-title"></div>
+      <div class="ql-title-group">
+        <div class="ql-title"></div>
+        <div class="ql-subtitle"></div>
+      </div>
       <div class="ql-actions">
         <button class="ql-action" type="button" data-ql="open" title="Open with Default App">${glyph('open', 14)}<span class="ql-action-label">Open with Default App</span></button>
       </div>
@@ -3287,7 +4161,7 @@ function openQuickLook(item) {
     <button class="ql-nav ql-next" type="button" aria-label="Next" title="Next">${glyph('chevron-right', 19)}</button>
   </div>`);
   const el = layer.firstElementChild;
-  const ql = { layer, el, list, index: Math.max(0, list.findIndex((i) => i.path === item.path)), token: 0, item, modal: null };
+  const ql = { layer, el, list, index: Math.max(0, list.findIndex((i) => i.path === item.path)), token: 0, item, modal: null, cleanupFns: [], showFallback: () => {} };
   state.quickLook = ql;
   ql.modal = registerModal({
     layer, el, kind: 'quicklook',
@@ -3296,13 +4170,23 @@ function openQuickLook(item) {
       else if (e.key === 'ArrowRight') { e.preventDefault(); quickLookStep(1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); quickLookStep(-1); }
     },
-    onClose: () => { if (state.quickLook === ql) state.quickLook = null; },
+    onClose: () => {
+      runQuickLookCleanup(ql);
+      if (state.quickLook === ql) state.quickLook = null;
+    },
   });
 
   el.querySelector('.ql-close').addEventListener('click', () => closeQuickLook());
   el.querySelector('.ql-prev').addEventListener('click', () => quickLookStep(-1));
   el.querySelector('.ql-next').addEventListener('click', () => quickLookStep(1));
   el.addEventListener('click', (e) => {
+    const link = e.target.closest('[data-ql-link]');
+    if (link) {
+      e.preventDefault();
+      const url = link.getAttribute('data-ql-link') || '';
+      if (url) copyText(url).then((ok) => showToast(ok ? 'Link copied to clipboard.' : 'Couldn’t copy the link.', { duration: 1800 }));
+      return;
+    }
     const btn = e.target.closest('[data-ql="open"], [data-ql="open2"]');
     if (!btn) return;
     const it = ql.list[ql.index];
@@ -3327,10 +4211,13 @@ function showQuickLookItem() {
   if (!ql) return;
   const item = ql.list[ql.index];
   if (!item) return;
+  runQuickLookCleanup(ql);
   ql.item = item;
   const token = (ql.token += 1);
   const el = ql.el;
   el.querySelector('.ql-title').textContent = item.name;
+  el.querySelector('.ql-title').title = item.name;
+  setQuickLookSubtitle(ql, [item.kind || (item.isDirectory ? 'Folder' : 'Document'), item.isDirectory ? '' : formatBytes(item.size)].filter(Boolean).join(' · '));
   const prev = el.querySelector('.ql-prev');
   const next = el.querySelector('.ql-next');
   const many = ql.list.length > 1;
@@ -3352,71 +4239,49 @@ function showQuickLookItem() {
     body.className = 'quicklook-body';
     body.innerHTML = qlFallbackHTML(item, note);
   };
+  ql.showFallback = showFallback;
+  const setSubtitle = (text) => { if (ql.token === token) setQuickLookSubtitle(ql, text); };
+  const runAsync = (fn) => {
+    Promise.resolve().then(fn).catch((err) => {
+      if (ql.token === token) showFallback(err && err.message ? err.message : 'Preview failed.');
+    });
+  };
 
   if (item.isImage) {
-    body.classList.add('is-image');
-    const img = new Image();
-    img.className = 'ql-image';
-    img.alt = item.name;
-    img.draggable = false;
-    img.onload = () => {
-      if (ql.token !== token) return;
-      body.innerHTML = '';
-      body.appendChild(img);
-    };
-    img.onerror = () => showFallback('This image can’t be displayed.');
-    img.src = rawUrl(item);
+    renderImagePreview(body, item, ql, token, setSubtitle);
   } else if (item.isPdf) {
-    body.innerHTML = `<iframe class="ql-pdf" src="${esc(rawUrl(item))}#toolbar=1&navpanes=0&view=FitH" title="${esc(item.name)}"></iframe>`;
+    runAsync(() => renderPdfPreview(body, item, ql, token, setSubtitle));
   } else if (item.isVideo) {
-    body.classList.add('is-media');
-    const v = document.createElement('video');
-    v.controls = true;
-    v.preload = 'metadata';
-    v.src = rawUrl(item);
-    v.addEventListener('error', () => showFallback('This video can’t be played.'), { once: true });
-    body.innerHTML = '';
-    body.appendChild(v);
+    renderVideoPreview(body, item, ql, token, setSubtitle);
   } else if (item.isAudio) {
-    body.innerHTML = `<div class="ql-audio-card">
-      <div class="ql-audio-art">${fileIcon(item, { size: 104 })}</div>
-      <div class="ql-name">${esc(item.name)}</div>
-      <div class="ql-kind">${esc(item.kind || 'Audio')} — ${esc(formatBytes(item.size))}</div>
-      <audio controls preload="metadata" src="${esc(rawUrl(item))}"></audio>
-    </div>`;
-    const au = body.querySelector('audio');
-    if (au) {
-      au.addEventListener('error', () => showFallback('This audio file can’t be played.'), { once: true });
-      au.addEventListener('loadedmetadata', () => {
-        if (ql.token !== token || !isFinite(au.duration)) return;
-        const k = body.querySelector('.ql-kind');
-        if (k) k.textContent = `${item.kind || 'Audio'} — ${formatBytes(item.size)} — ${Math.round(au.duration)} sec`;
-      }, { once: true });
-    }
+    renderAudioPreview(body, item, ql, token, setSubtitle);
+  } else if (isMarkdownItem(item)) {
+    runAsync(() => renderMarkdownPreview(body, item, ql, token, setSubtitle));
+  } else if (isDocxItem(item)) {
+    runAsync(() => renderDocxPreview(body, item, ql, token, setSubtitle));
+  } else if (item.isText && isCsvItem(item)) {
+    runAsync(() => renderCsvPreview(body, item, ql, token, setSubtitle));
   } else if (item.isText) {
-    api(`/api/text?path=${encodeURIComponent(item.path)}&max=262144`).then((res) => {
-      if (ql.token !== token) return;
-      body.innerHTML = `<div class="ql-text"><pre></pre>${res.truncated ? '<div class="ql-note">Showing the first part of this document because it’s too large to display in full.</div>' : ''}</div>`;
-      const pre = body.querySelector('pre');
-      if (pre) pre.textContent = res.text || ' ';
-    }).catch((err) => showFallback(err.message));
+    runAsync(() => renderTextPreview(body, item, ql, token, setSubtitle));
   } else if (item.isDirectory) {
     if (state.location.kind === 'trash') {
       showFallback('Put this item back to browse its contents.');
       return;
     }
-    api(`/api/list?path=${encodeURIComponent(item.path)}`).then((res) => {
+    runAsync(async () => {
+      const res = await api(`/api/list?path=${encodeURIComponent(item.path)}`);
       if (ql.token !== token) return;
-      const kids = res.items.slice(0, 14);
+      const kids = res.items.slice(0, 16);
+      body.className = 'quicklook-body is-folder';
       body.innerHTML = `<div class="ql-folder-summary">
-        ${fileIcon(item, { size: 128 })}
+        ${fileIcon(item, { size: 118 })}
         <h3>${esc(item.name)}</h3>
-        <div class="ql-kind">Folder — ${plural(res.items.length, 'item')}</div>
+        <div class="ql-kind">Folder · ${plural(res.items.length, 'item')}</div>
         ${res.items.length
           ? `<div class="ql-folder-list">${kids.map((k) => `<span>${k.isDirectory ? glyph('folder', 13) : ''}${esc(k.name)}</span>`).join('')}${res.items.length > kids.length ? `<span class="muted">+ ${res.items.length - kids.length} more</span>` : ''}</div>`
           : '<div class="ql-kind">This folder is empty</div>'}
       </div>`;
-    }).catch((err) => showFallback(err.message));
+    });
   } else {
     showFallback(null);
   }
@@ -3806,8 +4671,18 @@ function openSettings() {
         <div class="set-row"><div class="set-label">Show hidden files<small>Files and folders whose names begin with a dot.</small></div><input class="switch" type="checkbox" data-set="showHidden" aria-label="Show hidden files"></div>
         <div class="set-row"><div class="set-label">Keep folders on top<small>When sorting items inside a folder.</small></div><input class="switch" type="checkbox" data-set="keepFoldersTop" aria-label="Keep folders on top"></div>
       </div>
+      <div class="set-section-title">System Integration</div>
+      <div class="set-group">
+        <div class="set-row">
+          <div class="set-label">Replace Windows File Explorer<small>Force folders and drives opened from Windows to launch Expl instead of File Explorer.</small></div>
+          <input class="switch" type="checkbox" data-set="shellOverride" aria-label="Replace Windows File Explorer">
+        </div>
+        <div class="set-row set-info-row">
+          <div class="set-label"><small id="shellOverrideStatus">Checking system integration…</small></div>
+        </div>
+      </div>
       <div class="set-footer">
-        <span class="hint">Settings are remembered in this browser.</span>
+        <span class="hint">Appearance preferences are remembered on this computer.</span>
         <button class="mac-btn" type="button" data-reset>Reset All</button>
       </div>
     </div>
@@ -3853,12 +4728,88 @@ function openSettings() {
     const sw = e.target.closest('[data-set]');
     if (!sw) return;
     const key = sw.dataset.set;
+    if (key === 'shellOverride') { toggleShellOverride(sw.checked); return; }
     if (key === 'showHidden' && state.showHidden !== sw.checked) { toggleHidden(); return; }
     if (key === 'showSidebar' && state.showSidebar !== sw.checked) { toggleSidebar(); return; }
     if (key === 'showPathbar' && state.showPathbar !== sw.checked) { togglePathbar(); return; }
     if (key === 'keepFoldersTop' && state.keepFoldersTop !== sw.checked) { toggleKeepFoldersTop(); return; }
     syncSettingsUI();
   });
+  syncSettingsUI();
+  loadShellOverrideStatus();
+}
+
+/* ------------------------------------------------------------------ */
+/* Windows shell integration (replace File Explorer)                   */
+/* ------------------------------------------------------------------ */
+
+function shellOverrideNativeAvailable() {
+  return !!(tauriCore && state.info && state.info.platform === 'win32');
+}
+
+function shellOverrideStatusText() {
+  const sh = state.shellOverride || {};
+  if (sh.loading) return 'Checking system integration…';
+  if (sh.error) return `Couldn’t update integration: ${sh.error}`;
+  if (!sh.supported) return sh.note || 'Only available in the Windows desktop app.';
+  if (sh.busy) return 'Updating Windows File Explorer associations…';
+  if (sh.enabled) return `Active — folders and drives now open with Expl${sh.exePath ? ` (${sh.exePath})` : ''}. Turn off to restore File Explorer.`;
+  return 'Off — Windows File Explorer keeps opening folders and drives normally.';
+}
+
+async function loadShellOverrideStatus() {
+  if (!shellOverrideNativeAvailable()) {
+    state.shellOverride = {
+      supported: false, enabled: false, loading: false, busy: false, error: null, exePath: null,
+      note: tauriCore ? 'Only available on Windows.' : 'Only available in the Windows desktop app.',
+    };
+    syncSettingsUI();
+    return;
+  }
+  state.shellOverride = { ...state.shellOverride, loading: true, error: null };
+  syncSettingsUI();
+  try {
+    const res = await tauriCore.invoke('api_shell_override_status');
+    state.shellOverride = {
+      supported: !!res.supported, enabled: !!res.enabled, loading: false, busy: false, error: null,
+      exePath: res.exePath || null, note: res.note || '',
+    };
+  } catch (err) {
+    state.shellOverride = {
+      supported: false, enabled: false, loading: false, busy: false,
+      error: (typeof err === 'string' ? err : (err && err.message) || 'Unknown error'), exePath: null, note: '',
+    };
+  }
+  syncSettingsUI();
+}
+
+async function toggleShellOverride(enabled) {
+  const sh = state.shellOverride || {};
+  if (sh.loading || sh.busy) { syncSettingsUI(); return; }
+  if (!shellOverrideNativeAvailable() || !sh.supported) { syncSettingsUI(); return; }
+  if (enabled) {
+    const ok = await runDialog({
+      iconHTML: glyph('alert', 46),
+      title: 'Replace Windows File Explorer?',
+      message: 'Expl will become the system handler for opening folders and drives. This writes to your current-user registry (HKCU) and is fully reversed when you turn this switch off. If you move or uninstall Expl, turn it off first (or run Expl from the new location and turn it off there).',
+      confirmLabel: 'Replace Explorer', cancelLabel: 'Cancel',
+    });
+    if (!ok) { syncSettingsUI(); return; }
+  }
+  state.shellOverride = { ...state.shellOverride, busy: true, error: null };
+  syncSettingsUI();
+  try {
+    const res = await tauriCore.invoke('api_set_shell_override', { enabled });
+    state.shellOverride = {
+      supported: !!res.supported, enabled: !!res.enabled, loading: false, busy: false, error: null,
+      exePath: res.exePath || null, note: res.note || '',
+    };
+    showToast(res.enabled ? 'Expl now replaces File Explorer for folders and drives.' : 'Windows File Explorer restored.', { duration: 2400 });
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || 'Couldn’t update the system setting.';
+    state.shellOverride = { ...state.shellOverride, busy: false, error: msg };
+    showToast(msg, { duration: 3600 });
+  }
   syncSettingsUI();
 }
 
@@ -3871,14 +4822,27 @@ function syncSettingsUI() {
     const cur = kind === 'theme' ? state.theme : kind === 'view' ? state.view : null;
     $$('.seg-btn', seg).forEach((b) => b.classList.toggle('active', b.dataset.value === cur));
   });
+  const sh = state.shellOverride || {};
   $$('[data-set]', el).forEach((sw) => {
     const key = sw.dataset.set;
+    if (key === 'shellOverride') {
+      sw.checked = !!sh.enabled;
+      sw.disabled = !!sh.loading || !!sh.busy || !sh.supported;
+      sw.setAttribute('aria-busy', sh.busy ? 'true' : 'false');
+      return;
+    }
     sw.checked = key === 'showHidden' ? state.showHidden
       : key === 'showSidebar' ? state.showSidebar
         : key === 'showPathbar' ? state.showPathbar
           : key === 'keepFoldersTop' ? state.keepFoldersTop
             : false;
   });
+  const statusEl = el.querySelector('#shellOverrideStatus');
+  if (statusEl) {
+    statusEl.textContent = shellOverrideStatusText();
+    statusEl.classList.toggle('is-error', !!sh.error);
+    statusEl.classList.toggle('is-active', !!sh.enabled && !sh.loading && !sh.busy);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3956,7 +4920,7 @@ function openAbout() {
 /* ------------------------------------------------------------------ */
 
 function initWindowControls() {
-  els.traffic.addEventListener('click', (e) => {
+  els.traffic?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-tl]');
     if (!b) return;
     const act = b.dataset.tl;
@@ -3979,6 +4943,13 @@ function initWindowControls() {
     toggleZoom();
   });
   els.win.addEventListener('animationend', () => { els.win.style.animation = 'none'; }, { once: true });
+  if (tauriWindow && typeof tauriWindow.onResized === 'function') {
+    const syncMaximized = async () => {
+      try { els.win.classList.toggle('is-maximized', await tauriWindow.isMaximized()); } catch { /* ignore */ }
+    };
+    tauriWindow.onResized(syncMaximized);
+    syncMaximized();
+  }
 }
 
 function initSidebarResizer() {
@@ -4052,10 +5023,242 @@ async function toggleExpand(path, force) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Marquee (rubber-band) selection                                     */
+/* ------------------------------------------------------------------ */
+
+const MARQUEE_THRESHOLD = 4;
+const MARQUEE_EDGE = 28;
+let marqueeDrag = null;
+let suppressClickAfterMarquee = false;
+
+function isMarqueeDragging() {
+  return !!(marqueeDrag && marqueeDrag.active);
+}
+
+function marqueeScopeForTarget(target) {
+  if (!target || !target.closest) return null;
+  if (target.closest('[data-path], [data-action], button, input, textarea, select, a, .list-col, .list-header, .disclosure, .col-preview, .gallery-stage, .empty-state')) return null;
+  const view = effectiveView();
+  let scope = null;
+  if (view === 'icon') scope = target.closest('.view-icon');
+  else if (view === 'list') scope = target.closest('.list-body');
+  else if (view === 'column') scope = target.closest('.col-column');
+  else if (view === 'gallery') scope = target.closest('.gallery-strip');
+  if (!scope || !els.content.contains(scope)) return null;
+  return { el: scope, view };
+}
+
+function marqueeSelectorForView(view) {
+  if (view === 'icon') return '.icon-item[data-path]';
+  if (view === 'list') return '.list-row[data-path]';
+  if (view === 'column') return '.col-item[data-path]';
+  return '.strip-item[data-path]';
+}
+
+function marqueeSelectionRect(m) {
+  const sr = m.scopeEl.getBoundingClientRect();
+  const raw = {
+    left: Math.min(m.startX, m.clientX), right: Math.max(m.startX, m.clientX),
+    top: Math.min(m.startY, m.clientY), bottom: Math.max(m.startY, m.clientY),
+  };
+  return {
+    left: Math.max(raw.left, sr.left),
+    right: Math.min(raw.right, sr.right),
+    top: Math.max(raw.top, sr.top),
+    bottom: Math.min(raw.bottom, sr.bottom),
+  };
+}
+
+function paintMarqueeSelection(m) {
+  const sel = state.selection;
+  m.scopeEl.querySelectorAll(m.selector).forEach((el) => {
+    const path = el.dataset.path;
+    if (!path) return;
+    const blockedAncestor = m.view === 'column' && el.classList.contains('ancestor');
+    el.classList.toggle('selected', !blockedAncestor && sel.has(path));
+  });
+}
+
+function updateMarqueeSelection(m) {
+  const rect = marqueeSelectionRect(m);
+  if (rect.right < rect.left || rect.bottom < rect.top) return;
+  const contentRect = els.content.getBoundingClientRect();
+  if (m.overlay) {
+    m.overlay.style.left = `${Math.round(rect.left - contentRect.left)}px`;
+    m.overlay.style.top = `${Math.round(rect.top - contentRect.top)}px`;
+    m.overlay.style.width = `${Math.max(0, Math.round(rect.right - rect.left))}px`;
+    m.overlay.style.height = `${Math.max(0, Math.round(rect.bottom - rect.top))}px`;
+  }
+  const next = new Set(m.base);
+  let lastHit = null;
+  m.scopeEl.querySelectorAll(m.selector).forEach((el) => {
+    const path = el.dataset.path;
+    if (!path) return;
+    if (m.view === 'column' && el.classList.contains('ancestor')) return;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    if (r.right > rect.left && r.left < rect.right && r.bottom > rect.top && r.top < rect.bottom) {
+      next.add(path);
+      lastHit = path;
+    }
+  });
+  let changed = next.size !== state.selection.size;
+  if (!changed) for (const p of next) if (!state.selection.has(p)) { changed = true; break; }
+  if (changed) {
+    state.selection = next;
+    if (lastHit) state.lastSelected = lastHit;
+    else if (m.additive) {
+      if (!state.lastSelected || !next.has(state.lastSelected)) {
+        state.lastSelected = next.size ? [...next][next.size - 1] : null;
+      }
+    } else {
+      state.lastSelected = null;
+    }
+    updateStatus();
+  }
+  paintMarqueeSelection(m);
+}
+
+function autoScrollMarqueeScope(m) {
+  const sc = m.scopeEl;
+  const r = sc.getBoundingClientRect();
+  let dx = 0;
+  let dy = 0;
+  const canV = sc.scrollHeight > sc.clientHeight + 1;
+  const canH = sc.scrollWidth > sc.clientWidth + 1;
+  if (canV) {
+    if (m.clientY < r.top + MARQUEE_EDGE) {
+      const f = clamp((r.top + MARQUEE_EDGE - m.clientY) / MARQUEE_EDGE, 0, 1);
+      dy = -Math.max(2, Math.round(f * 18));
+    } else if (m.clientY > r.bottom - MARQUEE_EDGE) {
+      const f = clamp((m.clientY - (r.bottom - MARQUEE_EDGE)) / MARQUEE_EDGE, 0, 1);
+      dy = Math.max(2, Math.round(f * 18));
+    }
+  }
+  if (canH) {
+    if (m.clientX < r.left + MARQUEE_EDGE) {
+      const f = clamp((r.left + MARQUEE_EDGE - m.clientX) / MARQUEE_EDGE, 0, 1);
+      dx = -Math.max(2, Math.round(f * 18));
+    } else if (m.clientX > r.right - MARQUEE_EDGE) {
+      const f = clamp((m.clientX - (r.right - MARQUEE_EDGE)) / MARQUEE_EDGE, 0, 1);
+      dx = Math.max(2, Math.round(f * 18));
+    }
+  }
+  if (!dx && !dy) return false;
+  const top = sc.scrollTop;
+  const left = sc.scrollLeft;
+  if (dy) sc.scrollTop += dy;
+  if (dx) sc.scrollLeft += dx;
+  return sc.scrollTop !== top || sc.scrollLeft !== left;
+}
+
+function marqueeTick() {
+  const m = marqueeDrag;
+  if (!m || !m.active) return;
+  const scrolled = autoScrollMarqueeScope(m);
+  if (m.dirty || scrolled) {
+    m.dirty = false;
+    updateMarqueeSelection(m);
+  }
+  m.raf = requestAnimationFrame(marqueeTick);
+}
+
+function beginMarquee(m) {
+  m.active = true;
+  m.base = m.additive ? new Set(m.initialSelection) : new Set();
+  state.selection = new Set(m.base);
+  if (!m.additive) state.lastSelected = null;
+  const overlay = document.createElement('div');
+  overlay.className = 'selection-marquee';
+  overlay.setAttribute('aria-hidden', 'true');
+  els.content.appendChild(overlay);
+  m.overlay = overlay;
+  els.content.classList.add('is-marquee-selecting');
+  updateMarqueeSelection(m);
+  m.raf = requestAnimationFrame(marqueeTick);
+}
+
+function onMarqueePointerMove(e) {
+  const m = marqueeDrag;
+  if (!m || e.pointerId !== m.pointerId) return;
+  m.clientX = e.clientX;
+  m.clientY = e.clientY;
+  if (!m.active) {
+    if (Math.hypot(m.clientX - m.startX, m.clientY - m.startY) < MARQUEE_THRESHOLD) return;
+    beginMarquee(m);
+  }
+  e.preventDefault();
+  m.dirty = true;
+  updateMarqueeSelection(m);
+}
+
+function finishMarquee(cancelled = false) {
+  const m = marqueeDrag;
+  if (!m) return;
+  marqueeDrag = null;
+  window.removeEventListener('pointermove', onMarqueePointerMove, true);
+  window.removeEventListener('pointerup', onMarqueePointerUp, true);
+  window.removeEventListener('pointercancel', onMarqueePointerUp, true);
+  if (m.raf) cancelAnimationFrame(m.raf);
+  if (m.overlay) m.overlay.remove();
+  els.content.classList.remove('is-marquee-selecting');
+  if (!m.active) return;
+  if (cancelled) {
+    state.selection = m.initialSelection;
+    state.lastSelected = m.initialLastSelected;
+  }
+  syncSelection();
+  suppressClickAfterMarquee = true;
+  setTimeout(() => { suppressClickAfterMarquee = false; }, 0);
+}
+
+function onMarqueePointerUp(e) {
+  const m = marqueeDrag;
+  if (!m || e.pointerId !== m.pointerId) return;
+  m.clientX = e.clientX;
+  m.clientY = e.clientY;
+  if (!m.active && Math.hypot(m.clientX - m.startX, m.clientY - m.startY) >= MARQUEE_THRESHOLD) beginMarquee(m);
+  finishMarquee(false);
+}
+
+function onContentPointerDown(e) {
+  if (e.button !== 0 || inlineRenameState || marqueeDrag) return;
+  if (e.pointerType === 'touch') return;
+  const scope = marqueeScopeForTarget(e.target);
+  if (!scope) return;
+  // Scrollbar-only hit test for containers: compute from actual pointerdown event.
+  const sr = scope.el.getBoundingClientRect();
+  if (e.target === scope.el) {
+    const sbV = scope.el.offsetWidth - scope.el.clientWidth;
+    const sbH = scope.el.offsetHeight - scope.el.clientHeight;
+    if (sbV > 0 && scope.el.scrollHeight > scope.el.clientHeight && e.clientX > sr.left + scope.el.clientWidth) return;
+    if (sbH > 0 && scope.el.scrollWidth > scope.el.clientWidth && e.clientY > sr.top + scope.el.clientHeight) return;
+  }
+  marqueeDrag = {
+    pointerId: e.pointerId, scopeEl: scope.el, view: scope.view, selector: marqueeSelectorForView(scope.view),
+    startX: e.clientX, startY: e.clientY, clientX: e.clientX, clientY: e.clientY,
+    additive: !!(e.metaKey || e.ctrlKey), active: false, dirty: false,
+    initialSelection: new Set(state.selection), initialLastSelected: state.lastSelected,
+    base: null, overlay: null, raf: 0,
+  };
+  window.addEventListener('pointermove', onMarqueePointerMove, true);
+  window.addEventListener('pointerup', onMarqueePointerUp, true);
+  window.addEventListener('pointercancel', onMarqueePointerUp, true);
+}
+
+function onMarqueeKeyDown(e) {
+  if (e.key !== 'Escape' || !marqueeDrag) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  finishMarquee(true);
+}
+
+/* ------------------------------------------------------------------ */
 /* Event wiring: content, sidebar, path bar, toolbar                   */
 /* ------------------------------------------------------------------ */
 
 function onContentClick(e) {
+  if (suppressClickAfterMarquee) { suppressClickAfterMarquee = false; return; }
   if (inlineRenameState) return;
   const actionEl = e.target.closest('[data-action]');
   if (actionEl) {
@@ -4114,6 +5317,10 @@ function onContentContextMenu(e) {
 
 function initContentEvents() {
   els.content.addEventListener('scroll', onVirtualScroll, true);
+  els.content.addEventListener('scroll', () => { if (marqueeDrag && marqueeDrag.active) marqueeDrag.dirty = true; }, true);
+  els.content.addEventListener('pointerdown', onContentPointerDown);
+  window.addEventListener('keydown', onMarqueeKeyDown, true);
+  window.addEventListener('blur', () => { if (marqueeDrag) finishMarquee(true); });
   els.content.addEventListener('click', onContentClick);
   els.content.addEventListener('dblclick', onContentDblClick);
   els.content.addEventListener('contextmenu', onContentContextMenu);
@@ -4227,18 +5434,18 @@ function initToolbarEvents() {
 /* ------------------------------------------------------------------ */
 
 function initMenubarEvents() {
-  els.menubarMenus.addEventListener('click', (e) => {
+  els.menubarMenus?.addEventListener('click', (e) => {
     const trg = e.target.closest('.menu-trigger');
     if (!trg) return;
     if (activePopup && activePopup.type === 'menubar' && activePopup.id === trg.dataset.menu) { closePopup(); return; }
     openMenuBar(trg.dataset.menu);
   });
-  els.menubarMenus.addEventListener('pointerover', (e) => {
+  els.menubarMenus?.addEventListener('pointerover', (e) => {
     const trg = e.target.closest('.menu-trigger');
     if (!trg || trg.contains(e.relatedTarget)) return;
     if (activePopup && activePopup.type === 'menubar' && activePopup.id !== trg.dataset.menu) openMenuBar(trg.dataset.menu);
   });
-  els.menubarStatus.addEventListener('click', (e) => {
+  els.menubarStatus?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-status]');
     if (!btn) return;
     const s = btn.dataset.status;
@@ -4256,7 +5463,7 @@ function initMenubarEvents() {
 }
 
 function initDockEvents() {
-  els.dock.addEventListener('click', (e) => {
+  els.dock?.addEventListener('click', (e) => {
     const b = e.target.closest('.dock-item');
     if (!b) return;
     const app = b.dataset.app;
@@ -4390,8 +5597,8 @@ function handleModifiedShortcut(e, lower) {
   if (!alt && lower === 'o' && !shift) { openSelection(); return true; }
   if (!alt && lower === 'n' && shift) { if (state.location.kind === 'folder' && !state.search.active) newFolder(); return true; }
   if (!alt && lower === 'n' && !shift) { restoreWindow(); return true; }
-  if (!alt && lower === 'w' && !shift) { setWindowState('closed'); return true; }
-  if (!alt && lower === 'm' && !shift) { if (state.windowState === 'normal') setWindowState('minimized'); return true; }
+  if (!alt && lower === 'w' && !shift) { if (tauriWindow) tauriWindow.close(); else setWindowState('closed'); return true; }
+  if (!alt && lower === 'm' && !shift) { if (tauriWindow) tauriWindow.minimize(); else if (state.windowState === 'normal') setWindowState('minimized'); return true; }
   if (!alt && lower === 'q' && !shift) { showToast('Finder keeps running so you can browse your files.', { duration: 2400 }); return true; }
   if (!alt && lower === ',' && !shift) { openSettings(); return true; }
   if (lower === 'c' && alt && !shift) { copyPathOfSelection(); return true; }
@@ -4623,7 +5830,7 @@ let focusRefreshBusy = false;
 
 async function refreshOnFocus() {
   if (focusRefreshBusy || !state.info || state.windowState !== 'normal') return;
-  if (state.search.active || inlineRenameState || state.dragPaths.length || modalStack.length) return;
+  if (state.search.active || inlineRenameState || state.dragPaths.length || isMarqueeDragging() || modalStack.length) return;
   if (Date.now() - state.lastRefresh < 1200) return;
   focusRefreshBusy = true;
   const scrolled = captureScroll();
@@ -4640,7 +5847,7 @@ let autoRefreshBusy = false;
 async function autoRefreshFromWatch(ev) {
   if (autoRefreshBusy || !tauriCore) return;
   if (!state.info || state.location.kind !== 'folder' || document.hidden) return;
-  if (state.search.active || inlineRenameState || state.dragPaths.length || modalStack.length) return;
+  if (state.search.active || inlineRenameState || state.dragPaths.length || isMarqueeDragging() || modalStack.length) return;
   const changed = ev && ev.payload && ev.payload.path;
   if (changed && state.cwd && !samePath(changed, state.cwd)) return;
   autoRefreshBusy = true;
@@ -4653,28 +5860,51 @@ async function autoRefreshFromWatch(ev) {
   }
 }
 
+/* Liquid Glass: drive the pointer-following refraction glow on the chrome
+   surfaces (sidebar, toolbar, bottom bar) with a single rAF-throttled write. */
+function initLiquidGlass() {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const surfaces = document.querySelectorAll('.sidebar, .toolbar, .bottom-bar');
+  for (const el of surfaces) {
+    let raf = 0;
+    let lastX = 0;
+    let lastY = 0;
+    const paint = () => {
+      raf = 0;
+      el.style.setProperty('--lg-glow-x', lastX.toFixed(1) + 'px');
+      el.style.setProperty('--lg-glow-y', lastY.toFixed(1) + 'px');
+    };
+    el.addEventListener('pointermove', (e) => {
+      const r = el.getBoundingClientRect();
+      lastX = e.clientX - r.left;
+      lastY = e.clientY - r.top;
+      if (!raf) raf = requestAnimationFrame(paint);
+    }, { passive: true });
+    const clear = () => {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      el.style.setProperty('--lg-glow-x', '-999px');
+      el.style.setProperty('--lg-glow-y', '-999px');
+    };
+    el.addEventListener('pointerleave', clear, { passive: true });
+    el.addEventListener('pointercancel', clear, { passive: true });
+  }
+}
+
 async function initApp() {
   injectSprite();
   applyTheme();
-  buildMenubar();
-  buildDock();
   applySidebarState();
   initToolbarIcons();
 
+  initLiquidGlass();
   initWindowControls();
   initSidebarResizer();
   initContentEvents();
   initSidebarEvents();
   initToolbarEvents();
-  initMenubarEvents();
-  initDockEvents();
   initOutsideDismiss();
   initKeyboard();
   initDragAndDrop();
-
-  updateClock();
-  clockTimer = setInterval(updateClock, 15000);
-  initBattery();
 
   if (mediaDark.addEventListener) {
     mediaDark.addEventListener('change', () => { if (state.theme === 'auto') applyTheme(); });
@@ -4692,16 +5922,20 @@ async function initApp() {
   }
 
   buildSidebar();
-  buildDock();
   await loadTags();
 
-  let loc = readSavedLocation();
+  let startup = null;
+  if (tauriCore) {
+    try { startup = await tauriCore.invoke('api_startup_target'); } catch { startup = null; }
+  }
+  const startupSelect = startup && startup.select ? [startup.select] : null;
+  let loc = startup && startup.directory ? { kind: 'folder', path: startup.directory } : readSavedLocation();
   if (!loc) loc = { kind: 'folder', path: state.info.home };
   if (loc.kind === 'folder' && !loc.path) loc = { kind: 'folder', path: state.info.home };
 
   state.history = [{ ...loc }];
   state.historyIndex = 0;
-  await applyHistoryLocation(loc);
+  await applyHistoryLocation(loc, startupSelect);
   // If the remembered folder no longer exists, fall back to the home folder.
   if (state.error && loc.kind === 'folder' && !samePath(loc.path, state.info.home)) {
     state.history = [{ kind: 'folder', path: state.info.home }];
