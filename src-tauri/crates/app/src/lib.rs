@@ -11,12 +11,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
+mod watch;
+
 /// 全局应用状态：数据目录（`FINDER_DATA_DIR` 或 `~/.macfinder`）+ 变更类操作的串行锁
 /// （对应 server.js 的 `withMutationLock`）。
 #[derive(Clone)]
 pub struct AppState {
     data_dir: Arc<PathBuf>,
     mutation: Arc<Mutex<()>>,
+    /// 当前生效的目录监听（同一时刻至多一个；`api_watch` 替换 / 停止）。
+    watcher: Arc<Mutex<Option<watch::WatchHandle>>>,
 }
 
 impl AppState {
@@ -24,6 +28,7 @@ impl AppState {
         Self {
             data_dir: Arc::new(finder_platform::data_dir()),
             mutation: Arc::new(Mutex::new(())),
+            watcher: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -378,6 +383,53 @@ async fn api_reveal(path: String) -> Result<OkResult, String> {
     .await
 }
 
+/* ------------------------------------------------------------------ */
+/* 文件监听（Phase 2）                                                  */
+/* ------------------------------------------------------------------ */
+
+/// 对照 Phase 2 新增能力：切换当前监听的目录（`path = null` / 空串 → 停止监听）。
+/// 监听非递归目录；变更经去抖后由 `watch::watch_dir` 推送 `finder-fs-changed` 事件。
+/// 重复传入同一目录是幂等的（不重建 watcher）。
+#[tauri::command]
+async fn api_watch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<OkResult, String> {
+    let st = state.inner().clone();
+    let target = match path {
+        Some(p) if !p.trim().is_empty() => Some(normalize_path(&p).map_err(fail)?),
+        _ => None,
+    };
+    if let Some(ref dir) = target {
+        if !std::path::Path::new(dir).is_dir() {
+            return Err(format!("“{}” isn’t a folder that can be watched.", dir));
+        }
+    }
+    match tauri::async_runtime::spawn_blocking(move || -> Result<OkResult, String> {
+        let mut guard = st.watcher.lock().unwrap_or_else(|p| p.into_inner());
+        let same = match (&*guard, &target) {
+            (Some(cur), Some(next)) => cur.path == *next,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(OkResult { ok: true });
+        }
+        // 先丢弃旧监听（触发 Drop → watcher 析构 → 去抖线程退出），再建立新监听
+        *guard = None;
+        if let Some(dir) = target {
+            *guard = Some(watch::watch_dir(app, dir)?);
+        }
+        Ok(OkResult { ok: true })
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => Err(format!("Internal error: {e}")),
+    }
+}
+
 /// 启动 Tauri 应用。
 pub fn run() {
     tauri::Builder::default()
@@ -403,7 +455,8 @@ pub fn run() {
             api_trash_empty,
             api_set_tags,
             api_open,
-            api_reveal
+            api_reveal,
+            api_watch
         ])
         .run(tauri::generate_context!("../../tauri.conf.json"))
         .expect("error while running Expl");

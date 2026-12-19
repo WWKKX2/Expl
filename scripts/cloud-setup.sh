@@ -38,6 +38,14 @@ else
   log "Tauri Linux 系统库已齐全"
 fi
 
+# ---------- 2b. llvm-rc（Windows 目标交叉类型检查用） ----------
+# tauri-build 在 Windows 目标上通过 tauri-winres 调 llvm-rc 编译资源文件；缺它时 `cargo check --target x86_64-pc-windows-*` 会在 finder-app 的 build script 处失败。
+if ! command -v llvm-rc >/dev/null 2>&1; then
+  log "安装 llvm（提供 llvm-rc，用于 Windows 目标 cargo check）"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=2
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y llvm
+fi
+
 # ---------- 3. Rust 工具链 ----------
 export PATH="$HOME/.cargo/bin:$PATH"
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then

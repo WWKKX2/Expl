@@ -18,3 +18,4 @@ finder-platform = { path = "../platform" }
 tauri.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+notify = "9"

@@ -283,6 +283,14 @@ const tauriConvertFileSrc = (() => {
   } catch { return null; }
 })();
 
+/* 桌面壳事件桥（文件监听自动刷新用）：window.__TAURI__.event.listen 存在时可用 */
+const tauriEvent = (() => {
+  try {
+    const t = window.__TAURI__;
+    return t && t.event && typeof t.event.listen === 'function' ? t.event : null;
+  } catch { return null; }
+})();
+
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -374,6 +382,7 @@ async function tauriApi(path, method, body) {
         case '/api/move-back': return await call('api_move_back', { pairs: b.pairs || [] });
         case '/api/paste': return await call('api_paste', { sources: b.sources || [], destDir: b.destDir ?? '', mode: b.mode === 'cut' ? 'cut' : 'copy' });
         case '/api/tags': return await call('api_set_tags', { paths: b.paths || (b.path ? [b.path] : []), tag: b.tag, add: b.add !== false });
+        case '/api/watch': return await call('api_watch', { path: b.path ?? null });
         default: break;
       }
     }
@@ -863,6 +872,22 @@ function rawUrl(item) {
 }
 /* icons.js 里的缩略图 <img> 与这里共用同一 URL 解析器（桌面壳下为 asset://localhost/…） */
 setRawUrlResolver(rawUrl);
+
+/* 文件监听（桌面壳）：当前目录交给 Rust 侧 notify 监听，外部变更经去抖后推送 finder-fs-changed 事件 */
+let watchedPath = null;
+let watchSeq = 0;
+async function syncWatcher(target) {
+  if (!tauriCore) return;
+  const next = target || null;
+  if (next === watchedPath) return;
+  watchedPath = next;
+  const seq = ++watchSeq;
+  try {
+    await tauriCore.invoke('api_watch', { path: next });
+  } catch {
+    if (seq === watchSeq) watchedPath = undefined;
+  }
+}
 
 function replaceBrokenThumb(img) {
   const wrap = img.closest('.thumb-wrap');
@@ -1514,6 +1539,7 @@ async function refresh({ keepSelection = true, pendingSelect = null, silent = fa
     pruneSelection();
     if (sel) applyPendingSelection(sel);
     state.lastRefresh = Date.now();
+    syncWatcher(loc.kind === 'folder' ? state.cwd : null);
     persistLocation();
     render();
   } catch (err) {
@@ -4065,6 +4091,24 @@ async function refreshOnFocus() {
   }
 }
 
+/* 文件监听触发的自动刷新：外部程序改动当前目录 → 静默重列（保留选择与滚动位置） */
+let autoRefreshBusy = false;
+async function autoRefreshFromWatch(ev) {
+  if (autoRefreshBusy || !tauriCore) return;
+  if (!state.info || state.location.kind !== 'folder' || document.hidden) return;
+  if (state.search.active || inlineRenameState || state.dragPaths.length || modalStack.length) return;
+  const changed = ev && ev.payload && ev.payload.path;
+  if (changed && state.cwd && !samePath(changed, state.cwd)) return;
+  autoRefreshBusy = true;
+  const scrolled = captureScroll();
+  try {
+    await refresh({ keepSelection: true, silent: true });
+    restoreScroll(scrolled);
+  } finally {
+    autoRefreshBusy = false;
+  }
+}
+
 async function initApp() {
   injectSprite();
   applyTheme();
@@ -4126,6 +4170,12 @@ async function initApp() {
   // Like Finder, pick up external changes when the window regains focus.
   window.addEventListener('focus', () => { refreshOnFocus(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshOnFocus(); });
+  // Desktop shell: Rust-side directory watcher pushes finder-fs-changed after debounce.
+  if (tauriEvent) {
+    try {
+      tauriEvent.listen('finder-fs-changed', (ev) => { autoRefreshFromWatch(ev); });
+    } catch { /* ignore */ }
+  }
 }
 
 initApp();

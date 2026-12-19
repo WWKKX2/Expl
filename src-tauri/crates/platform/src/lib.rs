@@ -1,11 +1,19 @@
 //! finder-platform：平台相关实现（Windows / Linux / macOS）。
 //!
-//! Phase 1：已知文件夹、主目录、主机名、磁盘卷与容量、默认程序打开 / 文件管理器定位。
-//! Phase 2 起在 Windows 上替换为更强的实现（KnownFolder、卷标、Shell 等），接口不变。
+//! - Windows（`cfg(windows)`，见 `win.rs`）：KnownFolder 特殊文件夹、逻辑驱动器（类型/卷标/容量，
+//!   `GetLogicalDrives` + `GetDriveTypeW` + `GetVolumeInformationW` + `GetDiskFreeSpaceExW`）、
+//!   `explorer.exe` 打开/定位。
+//! - Unix：`HOME` + 子目录候选、`statvfs` 容量、`xdg-open` / `open`。
+//!
+//! Linux 云主机上 Windows 分支只做 `cargo check --target x86_64-pc-windows-msvc` 类型检查，
+//! 运行时行为需 Windows 真机复验。
 
 use finder_core::model::{Drive, Favorite, SpecialFolders, SystemInfo};
 use finder_core::pathutil::{basename, dirname, normalize_path, same_path};
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod win;
 
 /// 当前编译目标的平台名（`linux` / `windows` / `macos` 等）。
 pub fn platform_name() -> &'static str {
@@ -89,6 +97,83 @@ pub fn hostname() -> String {
     "localhost".to_string()
 }
 
+/// 特殊文件夹的候选路径（按优先级排列，`pick_dir` 取第一个存在的目录）。
+struct FolderCandidates {
+    desktop: Vec<PathBuf>,
+    documents: Vec<PathBuf>,
+    downloads: Vec<PathBuf>,
+    pictures: Vec<PathBuf>,
+    music: Vec<PathBuf>,
+    videos: Vec<PathBuf>,
+    applications: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+fn push_env_dir(out: &mut Vec<PathBuf>, vars: &[&str], suffix: Option<&str>) {
+    for v in vars {
+        if let Ok(p) = std::env::var(v) {
+            if !p.trim().is_empty() {
+                let mut pb = PathBuf::from(p);
+                if let Some(s) = suffix {
+                    pb.push(s);
+                }
+                out.push(pb);
+            }
+        }
+    }
+}
+
+/// Windows：KnownFolder 优先（支持重定向），再回退到 `%USERPROFILE%\<子目录>` / `%APPDATA%` / `%ProgramData%`。
+#[cfg(windows)]
+fn folder_candidates(profile: &Path, _home: &Path) -> FolderCandidates {
+    fn kf(v: Option<String>) -> Vec<PathBuf> {
+        v.filter(|s| !s.trim().is_empty()).map(PathBuf::from).into_iter().collect()
+    }
+    let with_fallback = |known: Vec<PathBuf>, fallback: PathBuf| -> Vec<PathBuf> {
+        let mut v = known;
+        v.push(fallback);
+        v
+    };
+    let mut apps = kf(win::known_programs());
+    push_env_dir(&mut apps, &["APPDATA"], Some("Microsoft/Windows/Start Menu/Programs"));
+    push_env_dir(&mut apps, &["ProgramData"], Some("Microsoft/Windows/Start Menu/Programs"));
+    FolderCandidates {
+        desktop: with_fallback(kf(win::known_desktop()), profile.join("Desktop")),
+        documents: with_fallback(kf(win::known_documents()), profile.join("Documents")),
+        downloads: with_fallback(kf(win::known_downloads()), profile.join("Downloads")),
+        pictures: with_fallback(kf(win::known_pictures()), profile.join("Pictures")),
+        music: with_fallback(kf(win::known_music()), profile.join("Music")),
+        videos: with_fallback(kf(win::known_videos()), profile.join("Videos")),
+        applications: apps,
+    }
+}
+
+/// Unix（Linux / macOS）：`~/Desktop` 等约定目录；macOS 额外有 `~/Movies` 与 `/Applications`。
+#[cfg(not(windows))]
+fn folder_candidates(profile: &Path, home: &Path) -> FolderCandidates {
+    if cfg!(target_os = "macos") {
+        FolderCandidates {
+            desktop: vec![profile.join("Desktop")],
+            documents: vec![profile.join("Documents")],
+            downloads: vec![profile.join("Downloads")],
+            pictures: vec![profile.join("Pictures")],
+            music: vec![profile.join("Music")],
+            videos: vec![profile.join("Movies"), home.join("Movies"), profile.join("Videos")],
+            applications: vec![PathBuf::from("/Applications")],
+        }
+    } else {
+        FolderCandidates {
+            desktop: vec![profile.join("Desktop")],
+            documents: vec![profile.join("Documents")],
+            downloads: vec![profile.join("Downloads")],
+            pictures: vec![profile.join("Pictures")],
+            music: vec![profile.join("Music")],
+            videos: vec![profile.join("Videos"), home.join("Movies")],
+            applications: vec![PathBuf::from("/usr/share/applications")],
+        }
+    }
+}
+
 fn pick_dir(candidates: &[PathBuf]) -> Option<String> {
     for c in candidates {
         if c.as_os_str().is_empty() {
@@ -123,32 +208,17 @@ pub fn system_info() -> SystemInfo {
     };
     let home = home_pb.to_string_lossy().into_owned();
     let profile = profile_dir(&home_pb);
-
-    let (videos_sub, mut app_candidates): (&str, Vec<PathBuf>) = if cfg!(target_os = "macos") {
-        ("Movies", vec![PathBuf::from("/Applications")])
-    } else if cfg!(windows) {
-        let appdata = std::env::var("APPDATA").unwrap_or_default();
-        let mut v = Vec::new();
-        if !appdata.is_empty() {
-            v.push(PathBuf::from(&appdata).join("Microsoft/Windows/Start Menu/Programs"));
-        }
-        ("Videos", v)
-    } else {
-        ("Videos", vec![PathBuf::from("/usr/share/applications")])
-    };
-    if !cfg!(target_os = "macos") {
-        app_candidates.push(PathBuf::from("/usr/share/applications"));
-    }
+    let cands = folder_candidates(&profile, &home_pb);
 
     let sf = SpecialFolders {
         home: pick_dir(&[home_pb.clone()]),
-        desktop: pick_dir(&[profile.join("Desktop")]),
-        documents: pick_dir(&[profile.join("Documents")]),
-        downloads: pick_dir(&[profile.join("Downloads")]),
-        pictures: pick_dir(&[profile.join("Pictures")]),
-        music: pick_dir(&[profile.join("Music")]),
-        videos: pick_dir(&[profile.join(videos_sub), home_pb.join("Movies")]),
-        applications: pick_dir(&app_candidates),
+        desktop: pick_dir(&cands.desktop),
+        documents: pick_dir(&cands.documents),
+        downloads: pick_dir(&cands.downloads),
+        pictures: pick_dir(&cands.pictures),
+        music: pick_dir(&cands.music),
+        videos: pick_dir(&cands.videos),
+        applications: pick_dir(&cands.applications),
     };
 
     let user = username(&home);
@@ -191,8 +261,14 @@ pub fn system_info() -> SystemInfo {
 }
 
 /* ------------------------------------------------------------------ */
-/* 磁盘容量                                                            */
+/* 磁盘容量 / 卷                                                        */
 /* ------------------------------------------------------------------ */
+
+/// 某路径所在卷的 (可用字节, 总字节)，失败返回 (0, 0)。
+#[cfg(windows)]
+pub fn disk_usage(path: &str) -> (u64, u64) {
+    win::disk_usage(path)
+}
 
 #[cfg(unix)]
 fn statvfs_usage(path: &str) -> (u64, u64) {
@@ -215,89 +291,90 @@ fn statvfs_usage(path: &str) -> (u64, u64) {
     }
 }
 
-#[cfg(windows)]
-mod win {
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn GetDiskFreeSpaceExW(
-            lp_directory_name: *const u16,
-            lp_free_bytes_available_to_caller: *mut u64,
-            lp_total_number_of_bytes: *mut u64,
-            lp_total_number_of_free_bytes: *mut u64,
-        ) -> i32;
-    }
-}
-
-#[cfg(windows)]
-fn statvfs_usage(path: &str) -> (u64, u64) {
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut free = 0u64;
-    let mut total = 0u64;
-    let mut total_free = 0u64;
-    let ok = unsafe {
-        win::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free)
-    };
-    if ok != 0 {
-        (free, total)
-    } else {
-        (0, 0)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn statvfs_usage(_path: &str) -> (u64, u64) {
-    (0, 0)
-}
-
 /// 某路径所在卷的 (可用字节, 总字节)，失败返回 (0, 0)。
+#[cfg(not(windows))]
 pub fn disk_usage(path: &str) -> (u64, u64) {
     statvfs_usage(path)
 }
 
+/// 驱动器显示名（与 server.js `driveName` 一致）：C: → "Macintosh HD"；有卷标 → "卷标 (X:)"；否则 "Local Disk (X:)"。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_name(id: &str, volume_name: &str) -> String {
+    if id.eq_ignore_ascii_case("C:") {
+        return "Macintosh HD".to_string();
+    }
+    let clean = volume_name.trim();
+    if clean.is_empty() {
+        format!("Local Disk ({})", id.to_uppercase())
+    } else {
+        format!("{clean} ({})", id.to_uppercase())
+    }
+}
+
+#[cfg(windows)]
+fn list_drives() -> Vec<Drive> {
+    win::logical_drives()
+        .into_iter()
+        .map(|d| {
+            let is_system = d.id.eq_ignore_ascii_case("C:");
+            Drive {
+                name: drive_name(&d.id, &d.volume_name),
+                id: d.id,
+                path: d.path,
+                volume_name: d.volume_name,
+                is_system,
+                free: d.free,
+                total: d.total,
+                drive_type: d.drive_type,
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
 fn list_drives() -> Vec<Drive> {
     let mut drives = Vec::new();
-    if cfg!(windows) {
-        for letter in b'A'..=b'Z' {
-            let id = format!("{}:", letter as char);
-            let root = format!("{id}\\");
-            if !Path::new(&root).exists() {
-                continue;
-            }
-            let (free, total) = disk_usage(&root);
-            let is_system = letter == b'C';
-            let name = if is_system {
-                "Macintosh HD".to_string()
-            } else {
-                format!("Local Disk ({id})")
-            };
-            drives.push(Drive {
-                id,
-                path: root,
-                name,
-                volume_name: String::new(),
-                is_system,
-                free,
-                total,
-                drive_type: 3,
-            });
-        }
+    let (free, total) = disk_usage("/");
+    let name = if cfg!(target_os = "macos") {
+        "Macintosh HD"
     } else {
-        let (free, total) = disk_usage("/");
-        let name = if cfg!(target_os = "macos") {
-            "Macintosh HD"
-        } else {
-            "Computer"
-        };
-        drives.push(Drive {
-            id: "/".to_string(),
-            path: "/".to_string(),
-            name: name.to_string(),
-            volume_name: String::new(),
-            is_system: true,
-            free,
-            total,
-            drive_type: 3,
-        });
+        "Computer"
+    };
+    drives.push(Drive {
+        id: "/".to_string(),
+        path: "/".to_string(),
+        name: name.to_string(),
+        volume_name: String::new(),
+        is_system: true,
+        free,
+        total,
+        drive_type: 3,
+    });
+    if cfg!(target_os = "macos") {
+        if let Ok(rd) = std::fs::read_dir("/Volumes") {
+            let mut extra: Vec<Drive> = Vec::new();
+            for e in rd.flatten() {
+                let p = e.path();
+                let ps = p.to_string_lossy().into_owned();
+                if ps == "/" {
+                    continue;
+                }
+                let (f, t) = disk_usage(&ps);
+                let label = e.file_name().to_string_lossy().into_owned();
+                extra.push(Drive {
+                    id: ps.clone(),
+                    path: ps,
+                    name: label.clone(),
+                    volume_name: label,
+                    is_system: false,
+                    free: f,
+                    total: t,
+                    drive_type: 2,
+                });
+            }
+            extra.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            drives.extend(extra);
+        }
     }
     drives
 }
@@ -337,6 +414,14 @@ pub fn open_with_default(path: &str) -> Result<(), String> {
 }
 
 /// 在系统文件管理器中定位：Windows `explorer.exe /select,<path>`；macOS `open -R`；Linux 打开父目录。
+/// Windows `explorer.exe` 的定位参数：`/select,<路径>`。
+/// 整段作为**单个**参数传给 `Command`（Rust 对含空格参数自动加引号，路径里的空格 / 中文 / `&`
+/// 原样保留、不经 cmd.exe 解析，因此 `&` 不会被当作命令分隔符）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn explorer_select_arg(target: &str) -> String {
+    format!("/select,{target}")
+}
+
 pub fn reveal_in_os(path: &str) -> Result<(), String> {
     let target = if Path::new(path).exists() {
         path.to_string()
@@ -349,7 +434,7 @@ pub fn reveal_in_os(path: &str) -> Result<(), String> {
         }
     };
     if cfg!(windows) {
-        spawn_detached("explorer.exe", &[&format!("/select,{target}")])
+        spawn_detached("explorer.exe", &[&explorer_select_arg(&target)])
     } else if cfg!(target_os = "macos") {
         spawn_detached("open", &["-R", &target])
     } else {
@@ -385,9 +470,36 @@ mod tests {
     }
 
     #[test]
+    fn drive_name_rules() {
+        assert_eq!(drive_name("C:", ""), "Macintosh HD");
+        assert_eq!(drive_name("D:", ""), "Local Disk (D:)");
+        assert_eq!(drive_name("e:", "  Data  "), "Data (E:)");
+    }
+
+    #[test]
+    fn explorer_select_arg_keeps_spaces_cjk_ampersand() {
+        let p = "C:\\Users\\张 三 & 李四\\My Files\\a&b.txt";
+        let arg = explorer_select_arg(p);
+        assert_eq!(arg, format!("/select,{p}"));
+        assert!(arg.starts_with("/select,"));
+        assert!(arg.contains("张 三 & 李四"));
+        assert!(!arg.contains('"'));
+        let d = explorer_select_arg("D:\\a b\\c d");
+        assert_eq!(d, "/select,D:\\a b\\c d");
+    }
+
+    #[test]
     fn disk_usage_root_positive() {
-        let (free, total) = disk_usage("/");
-        assert!(total > 0, "total={total}");
-        assert!(free <= total);
+        #[cfg(unix)]
+        {
+            let (free, total) = disk_usage("/");
+            assert!(total > 0, "total={total}");
+            assert!(free <= total);
+        }
+        #[cfg(windows)]
+        {
+            let (_free, total) = disk_usage("C:\\");
+            assert!(total > 0, "total={total}");
+        }
     }
 }

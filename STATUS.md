@@ -1,8 +1,8 @@
 # 项目状态与交接文档（STATUS）
 
-> 更新时间：2026-12-19 11:00 GMT+8
-> 当前阶段：**Phase 0 ✅（Tauri 2 窗口壳）与 Phase 1 ✅（Rust API 迁移）已在云主机（Linux，Ubuntu 22.04 / Xvfb）实测通过；生产模式二进制内嵌 `public/`，不再依赖 Node server。下一步 Phase 2（Windows 集成），Windows 专属项待 Windows 真机复验。**
-> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`（含实测截图 `docs/screenshots/phase1-*.png`）。
+> 更新时间：2026-12-19 11:50 GMT+8
+> 当前阶段：**Phase 0 ✅ / Phase 1 ✅ / Phase 2 🟡（可测项全部在云主机 Linux 实测通过：notify 文件监听 + 自动刷新、应用内拖拽、16+4 单测；Windows 专属实现已写完并通过 `cargo check --target x86_64-pc-windows-msvc` 交叉类型检查，运行时行为待 Windows 真机复验）。下一步：Windows 真机复验回填 → Phase 3 内核增强。**
+> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`、`docs/phase2-report.md`（含实测截图 `docs/screenshots/phase1-*.png`、`phase2-*.png`）。
 > 本文档用于把项目迁移到云电脑继续构建与开发，内容自包含；代码事实以当前工作区为准。
 
 ---
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | Phase 0 窗口壳 | ✅ Linux 实测（Windows 真机待验） | 无边框/透明窗口、拖动、双击最大化、绿钮最大化/还原、黄钮最小化、红钮关闭、最小尺寸 860x560；见 `docs/phase0-report.md` |
 | Phase 1 Rust API 迁移 | ✅ Linux 实测（Windows 真机待验） | `server.js` 全部 `/api/*` → 20 个 Tauri 命令 + `asset://` 协议；`public/js/app.js` 的 `api()` 在桌面壳下走 `invoke`、Node 版走原 `fetch`；见 `docs/phase1-report.md` |
-| Phase 2 Windows 集成 | ⏳ 未开始 | 需 Windows 真机（MSVC / WebView2 / DWM / 卷信息 / `explorer.exe` 定位 / `notify` 监听） |
+| Phase 2 Windows 集成 | 🟡 Linux 可测项 ✅ / 交叉类型检查 ✅（Windows 运行时待真机） | ① `crates/platform/src/win.rs`（windows-sys 0.61：`SHGetKnownFolderPath` 特殊文件夹、`GetLogicalDrives`/`GetDriveTypeW`/`GetVolumeInformationW`/`GetDiskFreeSpaceExW` 卷标容量、`explorer.exe /select,`）② `crates/app/src/watch.rs` + `api_watch` + `notify 9`（非递归单目录、180 ms 去抖 → `finder-fs-changed`）③ `app.js`：`syncWatcher()`/`autoRefreshFromWatch()`/`tauriEvent.listen` 自动刷新 ④ `tauri.conf.json` `dragDropEnabled:false` 保住 Windows HTML5 拖拽 ⑤ 从资源管理器拖入（增强）与 Shell 图标（可选）未做；见 `docs/phase2-report.md` §7 真机复验清单 |
 | Phase 3 内核增强 / Phase 4 打包 | ⏳ 未开始 | 见 §6.2 |
 
 **现在怎么构建 / 运行（云主机）**
@@ -22,7 +22,8 @@
 bash scripts/cloud-setup.sh                       # 云主机重启后先跑（系统层会回滚），幂等
 export PATH="$HOME/.cargo/bin:$PATH"; export CARGO_BUILD_JOBS=2
 cd src-tauri
-cargo test -p finder-core -p finder-platform      # 16 + 2 单测
+cargo test -p finder-core -p finder-platform      # 16 + 4 单测
+cargo check -p finder-app --target x86_64-pc-windows-msvc   # Windows 交叉类型检查（需 llvm-rc：apt 包 llvm，cloud-setup.sh 步骤 2b）
 cargo build                                       # dev 模式：加载 devUrl http://127.0.0.1:4173（需另起 node server.js）
 cargo tauri build --debug --no-bundle             # 生产模式：内嵌 ../public，产物 target/debug/expl，增量约 1 分钟
 DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./target/debug/expl &
@@ -34,7 +35,9 @@ DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
 - 数据目录：`FINDER_DATA_DIR` 优先，否则 `~/.macfinder`（`tags.json` / `trash.json` / `Trash/`），Node 版与 Rust 版共用同一格式。
 - 前端传输层：`app.js` 的 `tauriCore = window.__TAURI__?.core`；`api()` → `tauriApi()` 路由表 → `invoke('api_*')`；`rawUrl()` → `convertFileSrc()`；`icons.js::fileIcon()` 通过 `setRawUrlResolver(rawUrl)` 共用解析器；末尾有调试桥 `window.__finder = { api, rawUrl, state }`。
 - 本目录现为 Git 仓库（`core.filemode=false`），提交历史：`3bd7e15`（Web 基线）→ `392cf3d`（环境检查）→ `5054de1`（Phase 0）→ Phase 1（见 `git log`）。
-- 已知限制：Windows 运行时未验证；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）。
+- 文件监听（Phase 2）：`refresh()` 成功分支 `syncWatcher(state.cwd)` → `invoke('api_watch', {path})`（`tauriApi` 也有 `POST /api/watch` 映射）；Rust 侧 `AppState.watcher: Arc<Mutex<Option<WatchHandle>>>`，`watch_dir()` 用 `notify::recommended_watcher` 监听单个目录（非递归），跳过 `Access` 事件，180 ms 静默期后 `app.emit("finder-fs-changed", {"path": dir})`；前端 `tauriEvent.listen` → `autoRefreshFromWatch()`（守卫：`autoRefreshBusy`/隐藏/搜索/行内改名/拖拽/模态/路径匹配）→ `refresh({keepSelection:true, silent:true})` 并恢复滚动。进入废纸篓或标签视图时 `syncWatcher(null)` 停绑。
+- Windows 平台（Phase 2）：`platform/src/win.rs` 仅 `cfg(windows)` 编译；`list_drives()`/`folder_candidates()`/`disk_usage()` 按 `cfg(windows)` 分支；`tauri.conf.json` `app.windows[0].dragDropEnabled = false`（否则 Windows WebView2 接管拖放、应用内 HTML5 DnD 会失效）。
+- 已知限制：Windows 运行时未验证（仅 msvc 类型检查）；从资源管理器拖入未做；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）。
 
 ## 1. 一句话现状
 
@@ -171,13 +174,13 @@ Expl/
 - [x] 错误以字符串返回，前端现有 `api()` 错误处理可直接使用；POST 参数注意 Tauri 2 的 camelCase 映射。
 - [x] **验收（Linux 云主机）**：不启动 Node 服务，生产模式二进制内嵌 `public/` 实测——集成探针 47/47（20 个路由全部命令 + 错误映射 + asset 协议）+ 真实 UI 交互（列表/缩略图/图片·文本·PDF 快速查看/搜索/标签视图/废纸篓/放回/关于）；夹具为 `/tmp/expl-p1-home`（等价 demo-folder），未逐项回归 `demo-folder/` 本身；视频预览受云主机缺 GStreamer 解码插件限制。Windows 运行时待真机复验。
 
-**Phase 2：Windows 集成（1.5–2.5 天）**
-- [ ] 系统信息：主目录、桌面/文稿/下载/图片/音乐/视频/程序目录、真实磁盘卷标与容量（可用 `sysinfo`/`windows` crate，替代 PowerShell）。
-- [ ] 打开文件/定位：`explorer.exe`、`/select,`；验证含空格、中文、`&` 的路径。
-- [ ] 剪贴板/拖拽：至少保证应用内拖拽；从资源管理器拖入（Tauri drag-drop 事件）列为增强。
-- [ ] 文件监听：`notify`（ReadDirectoryChangesW）做防抖刷新，替代仅焦点刷新。
-- [ ] 回收站：沿用 `FINDER_DATA_DIR/Trash` 索引与重试逻辑；路径长度 >230 加 `\\?\`。
-- [ ] 可选：Shell 图标/缩略图（保留现有 SVG 图标作为默认，缩略图可用 `image` crate 或 Windows Shell）。
+**Phase 2：Windows 集成（1.5–2.5 天）** — 🟡 2026-12-19 云主机 Linux 可测项实测 + msvc 交叉类型检查通过；Windows 运行时待真机复验（`docs/phase2-report.md` §7 清单）
+- [x] 系统信息：主目录、桌面/文稿/下载/图片/音乐/视频/程序目录、真实磁盘卷标与容量（`windows-sys 0.61`：`SHGetKnownFolderPath` + `GetLogicalDrives`/`GetDriveTypeW`/`GetVolumeInformationW`/`GetDiskFreeSpaceExW`，替代 PowerShell）。〔已实现并通过 `--target x86_64-pc-windows-msvc` 类型检查；**Windows 运行时待真机**；`drive_name` 规则有单测〕
+- [x] 打开文件/定位：`explorer.exe`、`/select,`；验证含空格、中文、`&` 的路径。〔参数构造 `explorer_select_arg()` 有单测（空格/中文/`&` 原样单参数传入，不经 cmd.exe）；Linux 等价路径 `xdg-open`；**Windows 真机待验**〕
+- [x] 剪贴板/拖拽：至少保证应用内拖拽；从资源管理器拖入（Tauri drag-drop 事件）列为增强。〔应用内拖拽 Linux/Xvfb 实测通过（拖到文件夹 → 高亮 → 移动落盘 + Undo 提示，`phase2-drag-*.png`）；`tauri.conf.json` 设 `dragDropEnabled:false` 以免 Windows WebView2 接管拖放破坏 HTML5 DnD；**从资源管理器拖入未做（增强项）**；Windows 真机待验〕
+- [x] 文件监听：`notify`（ReadDirectoryChangesW）做防抖刷新，替代仅焦点刷新。〔notify 9，非递归单目录，180 ms 静默期；探针 16/16（`phase2-probe-16-pass.png`）+ UI 实测：外部增/删/新建自动出现、导航换绑、废纸篓停绑、返回重绑、行内改名不被打断；**Windows `ReadDirectoryChangesW` 运行时待真机**〕
+- [x] 回收站：沿用 `FINDER_DATA_DIR/Trash` 索引与重试逻辑；路径长度 >230 加 `\\?\`。〔Phase 1 内核已实现（`finder-core::fsops::fs_path` + trash 单测）；**Windows >230 长路径真机待验**〕
+- [ ] 可选：Shell 图标/缩略图（保留现有 SVG 图标作为默认，缩略图可用 `image` crate 或 Windows Shell）。〔未做（可选项）〕
 
 **Phase 3：Arke 风格内核增强（3–5 天，可迭代）**
 - [ ] 后台任务队列：复制/移动/删除支持进度、取消、暂停（先取消/进度，暂停后置）。
@@ -303,6 +306,6 @@ where link
 - [ ] **云电脑：安装 Rust/MSVC/WebView2/Tauri CLI 并验证**
 - [x] **Phase 0：Tauri 壳 + 玻璃/圆角/无边框窗口验证**（Linux 云主机通过；Windows 真机项待验）
 - [x] Phase 1：Rust API 迁移（Linux 云主机通过；Windows 运行时待真机复验）
-- [ ] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）
+- [x] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）〔Linux 实测 + msvc 交叉类型检查通过；Windows 运行时与增强项「从资源管理器拖入」待真机/后续〕
 - [ ] Phase 3：后台任务队列、虚拟滚动、可选索引
 - [ ] Phase 4：打包安装与回归
