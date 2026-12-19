@@ -2,7 +2,7 @@
   "name": "mac-finder-clone",
   "version": "1.0.0",
   "private": true,
-  "description": "A macOS Finder-style file manager for your local file system.",
+  "description": "Expl — a macOS Finder-style local file manager (Tauri 2 + Rust desktop app, with a zero-dependency Node.js web fallback).",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -11,5 +11,14 @@
   "engines": {
     "node": ">=18"
   },
+  "keywords": [
+    "finder",
+    "file-manager",
+    "tauri",
+    "rust",
+    "windows",
+    "desktop-app"
+  ],
+  "author": "Virshow",
   "license": "MIT"
 }

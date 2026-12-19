@@ -1,0 +1,20 @@
+# 统一使用 LF 换行；Git 自动识别文本与二进制
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.woff2 binary
+
+# 第三方库计入 vendored，不计入仓库语言统计
+public/vendor/** linguist-vendored
+
+# 文档与截图不计入语言统计
+docs/** linguist-documentation
+STATUS.md linguist-documentation

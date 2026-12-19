@@ -4,10 +4,26 @@ src-tauri/target/
 target/
 package-lock.json
 
+# 本地分发产物（Windows 安装包等，不进 Git）
+dist/
+
+# 环境变量与本地密钥
+.env
+.env.*
+!.env.example
+
+# 本地 AI 助手工作记录（个人过程文件，不进仓库）
+.workbuddy-ai/
+
+# 测试与临时文件
+coverage/
+tmp/
+*.tmp
+
 # 系统与编辑器杂项
 .DS_Store
 Thumbs.db
 *.log
-
-# 本地分发产物（Windows 安装包等，不进 Git）
-dist/
+.vscode/
+.idea/
+*.swp
