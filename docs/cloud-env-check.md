@@ -53,9 +53,22 @@
 3. **apt 默认源不可达**，如要安装系统库（webkit2gtk 等）需先把 `/etc/apt/sources.list` 换到 aliyun / ustc / tuna 镜像（HTTPS 可用）。
 4. **crates.io API 403** 只是 API 站点限制，cargo 使用的 sparse 索引与下载 CDN 均可访问。
 
-## 5. 未执行的动作（等待确认）
+## 5. 配置执行记录（已完成，2026-12-19 08:23–08:47）
 
-- [ ] 安装 rustup + Rust stable（Linux 工具链）
-- [ ] 换 apt 镜像并安装 Tauri Linux 系统依赖
-- [ ] `cargo install tauri-cli --version "^2"`
-- [ ] `git init` 建立基线提交
+- [x] 安装 rustup 1.29.4 + Rust stable 工具链（`stable-x86_64-unknown-linux-gnu`）：
+  - `rustc 1.100.1`、`cargo 1.100.1`、`rustfmt 1.11.0-stable`、`clippy 0.1.100`
+  - 安装位置：`~/.cargo`（485 MB）、`~/.rustup`（624 MB）；已在 `~/.bashrc`、`~/.profile` 追加 `export PATH="$HOME/.cargo/bin:$PATH"`
+  - 注：Linux 云主机只能装 `x86_64-unknown-linux-gnu` 目标，不是文档里的 `stable-msvc`；`x86_64-pc-windows-msvc` 目标在此环境无法链接（无 MSVC）。
+- [x] apt 默认源（archive.ubuntu.com / security.ubuntu.com）不可达 → 已备份 `/etc/apt/sources.list.orig.bak` 并切换到 `https://mirrors.aliyun.com/ubuntu`（HTTPS）。
+- [x] 安装 Tauri Linux 系统依赖（apt，--no-install-recommends）：
+  - `libwebkit2gtk-4.1-dev 2.50.4`、`libjavascriptcoregtk-4.1-dev`、`libsoup-3.0-dev 3.0.7`、`libgtk-3-dev 3.24.33`、`libayatana-appindicator3-dev 0.5.90`、`libxdo-dev`
+  - pkg-config 可正常解析：webkit2gtk-4.1 / javascriptcoregtk-4.1 / gtk+-3.0 / libsoup-3.0 / librsvg-2.0 / ayatana-appindicator3-0.1
+- [x] `cargo install tauri-cli --version "^2" --locked` → **tauri-cli 2.13.1**（`cargo tauri --version` 正常；release 编译耗时 16m35s）。
+- [x] `git init`（分支 main）+ 基线提交：`3bd7e15 web version baseline`（50 个文件，新增 `.gitignore` 忽略 `node_modules/`、`target/`、`src-tauri/target/`）。
+  - 仓库仅在本机/云主机的项目目录内本地提交，未配置 remote；commit 身份为仓库本地配置 `Virshow <WWKKX2@users.noreply.github.com>`（全局 git 身份仍未设置）。
+
+## 6. 仍待确认 / 未做的事项
+
+- [ ] **Windows 专属验证（Phase 0 的 MSVC + WebView2 + Win10/11 无边框透明窗口）无法在 Linux 云主机完成**，需要另找 Windows 环境，或调整计划为「先做跨平台部分（前端 + finder-core）在 Linux 开发，Windows 壳另行验证」。
+- [ ] `src-tauri/` 尚未创建（Phase 0 未开始）。
+- [ ] 云主机资源偏紧（2 vCPU / 3.9 GB / 剩余约 8.5–9.4 GB 磁盘），后续 `src-tauri/target/` 增长需留意，必要时 `cargo clean`。
