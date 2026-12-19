@@ -1,13 +1,13 @@
 # 项目状态与交接文档（STATUS）
 
-> 更新时间：2026-12-19 12:40 GMT+8
-> 当前阶段：**Phase 0 ✅ / Phase 1 ✅ / Phase 2 🟡（可测项全部在云主机 Linux 实测通过；Windows 专属实现已写完并通过 `cargo check --target x86_64-pc-windows-msvc` 交叉类型检查，运行时行为待 Windows 真机复验）/ Phase 3 ✅（Linux 云主机实测通过：后台任务队列 + 取消、操作日志与重命名撤销、四视图虚拟滚动；探针 A1–E11 全 PASS + GUI 实测，Windows 真机待验）。下一步：Phase 4 打包发布 + Windows 真机复验回填。**
-> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`、`docs/phase2-report.md`、`docs/phase3-report.md`（含实测截图 `docs/screenshots/phase1-*.png`、`phase2-*.png`、`phase3-*.png`）。
+> 更新时间：2026-12-19 14:05 GMT+8
+> 当前阶段：**Phase 0 ✅ / Phase 1 ✅ / Phase 2 🟡（Linux 可测项通过；Windows 运行时待真机）/ Phase 3 ✅（Linux 云主机实测通过；Windows 真机待验）/ Phase 4 🟡（图标、产品标识/版本/包配置、WebView2 策略完成；Linux 重建 + 23+4 单测通过；已在 Linux 云主机用 `cargo-xwin` + `makensis` 交叉编译出 Windows `expl.exe` 与 NSIS 安装包 `Expl_0.2.0_x64-setup.exe`，产物静态校验通过；**Windows 真机安装/运行/卸载待复验**，未做代码签名）。下一步：Windows 真机复验（Phase 2/3/4 清单）并回填。**
+> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`、`docs/phase2-report.md`、`docs/phase3-report.md`、`docs/phase4-report.md`（含实测截图 `docs/screenshots/phase1-*.png` … `phase4-*.png`）。
 > 本文档用于把项目迁移到云电脑继续构建与开发，内容自包含；代码事实以当前工作区为准。
 
 ---
 
-## 0. 进度快照（2026-12-19 12:40）
+## 0. 进度快照（2026-12-19 14:05）
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
@@ -15,7 +15,7 @@
 | Phase 1 Rust API 迁移 | ✅ Linux 实测（Windows 真机待验） | `server.js` 全部 `/api/*` → 20 个 Tauri 命令 + `asset://` 协议；`public/js/app.js` 的 `api()` 在桌面壳下走 `invoke`、Node 版走原 `fetch`；见 `docs/phase1-report.md` |
 | Phase 2 Windows 集成 | 🟡 Linux 可测项 ✅ / 交叉类型检查 ✅（Windows 运行时待真机） | ① `crates/platform/src/win.rs`（windows-sys 0.61：`SHGetKnownFolderPath` 特殊文件夹、`GetLogicalDrives`/`GetDriveTypeW`/`GetVolumeInformationW`/`GetDiskFreeSpaceExW` 卷标容量、`explorer.exe /select,`）② `crates/app/src/watch.rs` + `api_watch` + `notify 9`（非递归单目录、180 ms 去抖 → `finder-fs-changed`）③ `app.js`：`syncWatcher()`/`autoRefreshFromWatch()`/`tauriEvent.listen` 自动刷新 ④ `tauri.conf.json` `dragDropEnabled:false` 保住 Windows HTML5 拖拽 ⑤ 从资源管理器拖入（增强）与 Shell 图标（可选）未做；见 `docs/phase2-report.md` §7 真机复验清单 |
 | Phase 3 内核增强 | ✅ Linux 实测（Windows 真机待验） | ① `crates/core/src/tasks.rs`：`CancelToken`/`ProgressSnapshot`/`Tracker`，256 KB 分块受控复制（逐块查取消、取消清半成品）、跨卷移动退化为受控复制、受控删除/清空；`paste_job`/`trash_job`/`delete_from_trash_job`/`empty_trash_job` ② `crates/core/src/journal.rs`：`FINDER_DATA_DIR/ops.json`（≤300 条、tmp+rename 原子写、损坏按空） ③ `crates/app/src/jobs.rs`：`JobManager` 后台任务队列（工作线程持全局 `mutation` 锁、`finder-job` 事件 80 ms 节流、终态写日志） ④ `lib.rs` 新命令 `api_job_start/api_job_get/api_job_cancel/api_job_list/api_journal`，同步命令写日志 ⑤ 前端：`#jobPanel` 任务卡（进度/取消/Cancelling…/部分结果 Toast）、重命名 Undo、View → Activity Log… 对话框 ⑥ 四视图虚拟滚动（`VIRTUAL_MIN=300`、`V_OVERSCAN=8`；10 000 项首屏渲染 图标 4383→3 ms、列表 16892→67 ms，DOM 10000+→140/34）；探针 `phase3-probe-pass.png` + GUI 截图 `phase3-job-*.png`/`phase3-rename-undo.png`/`phase3-activity-log.png`；**暂停、目录列表 generation/渐进更新、可选 `indexd` 未做**；见 `docs/phase3-report.md` |
-| Phase 4 打包发布 | ⏳ 未开始 | 见 §6.2 |
+| Phase 4 打包发布 | 🟡 产物已交叉编译 / Windows 真机待验 | ① 图标：`scripts/make-icon.py` 生成 1024 RGBA 母版 `src-tauri/icons/app-icon-1024.png` → `cargo tauri icon` 全量重生成 `icon.ico`(16/24/32/48/64/256)、`icon.icns`、各 PNG/Square/Store；删 android/ios；预览 `docs/screenshots/phase4-app-icon.png` ② 元数据：`productName=Expl`、`version=0.2.0`、`window.title=Expl`、`publisher=Virshow`、`copyright`、`category=Utility`、描述、`license=MIT`；`bundle.windows.webviewInstallMode=embedBootstrapper(silent)`、`allowDowngrades=false`、`nsis.{installMode=currentUser, compression=lzma, languages=[English], displayLanguageSelector=false, installerIcon=icons/icon.ico}`；workspace 版本 0.2.0 ③ 新增根 `src-tauri/build.rs`（+根 dev-dep `tauri-build`）：修复 `expl.exe` 缺 `.rsrc`（图标/版本/manifest 资源只在根 bin package 链接） ④ Linux 验证：`cargo test -p finder-core -p finder-platform` = 23+4；`cargo tauri build --debug --no-bundle` exit 0（0 warning）；Xvfb 启动截图 `phase4-linux-run.png` ⑤ **Windows 交叉产物**（云主机 Linux，`cargo-xwin 0.25.0` + xwin MSVC 14.44/Win11 SDK 10.0.26100 + clang-14 + lld-link 14 + makensis 3.08[补 `Win\RestartManager.nsh`] + `nsis_tauri_utils 0.6.1` 插件）：`expl.exe` 10 855 936 B sha256 `e711b103…3e9d`（PE32+ GUI x64，含 `.rsrc`，无 VCRUNTIME140 导入=静态 VC 运行时）；`Expl_0.2.0_x64-setup.exe` 4 400 718 B sha256 `2674318b…8a32`（嵌入 WebView2 引导器，per-user，LZMA，卸载注册表+快捷方式+可选删 `%APPDATA%`/`%LOCALAPPDATA%\dev.virshow.expl`）；副本在 `dist/windows/`（已 gitignore，随同步到本机） ⑥ **未做**：代码签名（SmartScreen 提示）、MSI、Windows 真机安装/卸载/功能复验；详见 `docs/phase4-report.md` |
 
 **现在怎么构建 / 运行（云主机）**
 
@@ -28,6 +28,12 @@ cargo check -p finder-app --target x86_64-pc-windows-msvc   # Windows 交叉类�
 cargo build                                       # dev 模式：加载 devUrl http://127.0.0.1:4173（需另起 node server.js）
 cargo tauri build --debug --no-bundle             # 生产模式：内嵌 ../public，产物 target/debug/expl，增量约 1 分钟
 DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./target/debug/expl &
+
+# Windows 交叉编译 + NSIS（Linux 云主机；一次性环境见 docs/phase4-report.md §4.3：cargo-xwin 预编译、clang-14、clang 软链、nsis_tauri_utils 插件、NSIS 3.13 RestartManager.nsh）
+export XWIN_ARCH=x86_64; unset RUSTFLAGS
+cargo tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+# 产物：target/x86_64-pc-windows-msvc/release/expl.exe
+#       target/x86_64-pc-windows-msvc/release/bundle/nsis/Expl_0.2.0_x64-setup.exe
 ```
 
 **当前结构要点（与下文 §3–§6 的旧描述冲突时，以这里为准）**
@@ -43,7 +49,8 @@ DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
   - Tauri 命令：`api_job_start(kind, payload) -> {id}`、`api_job_get(id) -> JobInfo`、`api_job_cancel(id)`、`api_job_list()`、`api_journal() -> JournalEntry[]`；`JobManager` 在 `AppState.jobs`，工作线程全程持 `AppState.mutation` 锁，每 80 ms 至多发一次 `finder-job` 事件，终态写 `ops.json` 并推送最终 `JobInfo{state: running|done|cancelled|failed, result?, error?}`。
   - 前端（`app.js`，现 4 729 行）：`runJob(kind, payload)` 先 `tauriEvent.listen('finder-job')` 再 `POST /api/jobs/start`，400 ms 轮询 `/api/job?id=` 兜底；`pasteInto/movePathsTo/trashItems/deleteTrashItems/emptyTrash` 在 `tauriCore` 下走 `runJob`，取消/部分结果有专门 Toast（`Copying was cancelled.`、`Moving stopped — …`、`Deleting was cancelled — N items deleted.`）；`updateJobCard` 渲染 `#jobPanel` 的 `.job-card`（`.job-cancel` → `POST /api/jobs/cancel`，`.job-fill` 可 indeterminate）；`undoRename(fromName, currentPath)` 用于行内/对话框重命名后的 `Renamed to “x”` + Undo Toast；`openActivityLog()` → `.mac-dialog.log-dialog`，View 菜单末尾 `Activity Log…`。
   - 虚拟滚动（`app.js` 常量 `VIRTUAL_MIN=300`、`V_OVERSCAN=8`、`LIST_ROW_H=26`、`COL_ROW_H=26`、`GALLERY_ITEM_W=89`）：图标（`.icon-v-space` + 绝对定位 `.icon-grid.v-win`，探针实测列数/行高）、列表（`.lv-top/.lv-rows/.lv-bot`）、分栏（逐列 `.cv-top/.cv-rows/.cv-bot`，`data-vcol="1"`）、画廊（`.gv-left/.gv-items/.gv-right`，`inline-block` 占位解决 WebKit flex 漏算）；`initVirtual()`/`syncVirtual(force)`/`onVirtualScroll`（capture 监听 + rAF 合并）/`virtualRevealPath`；滞回避免逐帧重建；`overflow-anchor: none` 禁滚动锚定；窗口 resize 140 ms 防抖重排图标网格。
-- 已知限制：Windows 运行时未验证（仅 msvc 类型检查）；从资源管理器拖入未做；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）；Phase 3 任务线程持全局 `mutation` 锁（写命令排队）、暂停未做、`api_list` 仍一次性返回（无 generation 渐进更新）、`indexd` 未做、`search_files` 上限 `MAX_VISITED=9000`/200 条不变。
+- 打包（Phase 4）：根 `src-tauri/build.rs` + 根 package `[build-dependencies] tauri-build`（让 `cargo:rustc-link-arg-bins` 的 `resource.lib` 真正链进 `expl.exe`，`.rsrc` 含图标/manifest/版本信息）；`crates/app/build.rs` 仍负责 `generate_context!` 所在 crate 的 ACL；`dist/windows/{expl.exe,Expl_0.2.0_x64-setup.exe}` 为交叉产物（`.gitignore` 忽略 `dist/`，随同步到本机）；图标母版 `src-tauri/icons/app-icon-1024.png` 由 `scripts/make-icon.py` 生成。
+- 已知限制：Windows 运行时未验证（仅 msvc 类型检查 + Linux 交叉编译产物，未在真机运行）；Windows 安装包未做代码签名（SmartScreen 提示）、MSI 未做；从资源管理器拖入未做；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）；Phase 3 任务线程持全局 `mutation` 锁（写命令排队）、暂停未做、`api_list` 仍一次性返回（无 generation 渐进更新）、`indexd` 未做、`search_files` 上限 `MAX_VISITED=9000`/200 条不变。
 
 ## 1. 一句话现状
 
@@ -195,12 +202,12 @@ Expl/
 - [ ] 可选 `indexd`：NTFS MFT/USN 文件名索引实现全盘快速搜索；先用 `notify` + SQLite/JSON 做小规模版本。〔未做（可选项）；搜索仍为 `fsops::search_files`，10 000 项目录搜索 592 ms 命中 1 条，受 `MAX_VISITED=9000` 上限约束〕
 - [x] **验收**：1 万项目录可流畅滚动/切换视图/搜索不冻结 UI。〔Linux/Xvfb 软件渲染 10 000 项夹具实测：E1/E3–E11 全 PASS；`docs/phase3-report.md` §4.2–4.3；**Windows 真机复验清单见报告 §7**〕
 
-**Phase 4：打包发布（1–2 天）**
-- [ ] 应用图标（`.ico` 等）、产品名、版本、标识符；NSIS 或 MSI 安装包。
-- [ ] WebView2 安装策略（Win11 自带；Win10 引导安装或离线捆绑）。
-- [ ] 回归：四视图、重命名、拖拽、标签、快速查看、回收站、设置、暗色、窗口控制、安装/卸载。
-- [ ] 可选代码签名；未签名需说明 SmartScreen 提示。
-- [ ] **验收**：干净 Windows 机器可安装、启动、浏览 `demo-folder/`、卸载无残留。
+**Phase 4：打包发布（1–2 天）** — 🟡 图标/元数据/配置 + Linux 交叉编译产物完成；Windows 真机安装/卸载待验（`docs/phase4-report.md`）
+- [x] 应用图标（`.ico` 等）、产品名、版本、标识符；NSIS 或 MSI 安装包。〔图标：`scripts/make-icon.py` → `cargo tauri icon` 全量重生成（`icon.ico` 6 帧、`icon.icns`、PNG/Square/Store）；Expl 0.2.0 / `dev.virshow.expl`；NSIS 安装包在 Linux 云主机交叉编译产出 `Expl_0.2.0_x64-setup.exe`（4.20 MiB，sha256 `2674318b…8a32`）并静态审计 installer.nsi；MSI 未做〕
+- [x] WebView2 安装策略（Win11 自带；Win10 引导安装或离线捆绑）。〔`webviewInstallMode = embedBootstrapper + silent`：安装包内嵌 `MicrosoftEdgeWebview2Setup.exe` 1.99 MB，缺 Runtime 时静默引导安装；离线 Fixed Version / offlineInstaller 未做〕
+- [ ] 回归：四视图、重命名、拖拽、标签、快速查看、回收站、设置、暗色、窗口控制、安装/卸载。〔四视图/重命名/拖拽/标签/快速查看/回收站/设置/暗色/窗口控制已在 Linux/Xvfb 及探针中验证；**安装/卸载与 Windows 真机全量回归待真机**（清单见报告 §7）〕
+- [ ] 可选代码签名；未签名需说明 SmartScreen 提示。〔未签名；已在 README 与报告 §6 说明 SmartScreen 提示〕
+- [ ] **验收**：干净 Windows 机器可安装、启动、浏览 `demo-folder/`、卸载无残留。〔**待真机**；产物已同步到本机 `dist\windows\`，按 `docs/phase4-report.md` §7 执行〕
 
 ---
 
@@ -315,4 +322,4 @@ where link
 - [x] Phase 1：Rust API 迁移（Linux 云主机通过；Windows 运行时待真机复验）
 - [x] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）〔Linux 实测 + msvc 交叉类型检查通过；Windows 运行时与增强项「从资源管理器拖入」待真机/后续〕
 - [x] Phase 3：后台任务队列（进度/取消）、操作日志与重命名撤销、四视图虚拟滚动〔Linux 云主机实测 + msvc 交叉类型检查通过；Windows 真机待验；暂停、目录 generation 渐进更新、可选 `indexd` 未做〕
-- [ ] Phase 4：打包安装与回归
+- [ ] Phase 4：打包安装与回归〔图标、产品标识/版本/NSIS+WebView2 配置、根 `build.rs` 资源链接修复、Linux 交叉编译出 Windows `expl.exe` + NSIS 安装包并静态校验通过；**Windows 真机安装/启动/卸载与全量回归待验**；代码签名/MSI 未做〕

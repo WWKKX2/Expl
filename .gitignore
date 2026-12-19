@@ -8,3 +8,6 @@ package-lock.json
 .DS_Store
 Thumbs.db
 *.log
+
+# 本地分发产物（Windows 安装包等，不进 Git）
+dist/

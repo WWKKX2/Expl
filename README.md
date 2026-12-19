@@ -2,7 +2,7 @@
 
 一个在浏览器中运行、外观高度还原 macOS Finder 的本地文件管理器。它真实读写本机文件系统，复刻了 Finder 的窗口结构、侧边栏、工具栏、四种视图、交通灯窗口控件、菜单栏、Dock、快速查看、显示简介、设置面板与明暗主题。
 
-当前交付采用 **Node.js 本地服务 + 原生 HTML/CSS/ES Modules 前端**：零运行时依赖、无需构建、无需安装 `node_modules`。关于是否应该用 Rust 重写、如何迁移到 Tauri 2，以及 Rust 开发环境、依赖与资源占用，见 [docs/rust-tauri.md](docs/rust-tauri.md)，下文也给出结论摘要。
+当前主线是 **Tauri 2 + Rust 桌面版（v0.2.0）**：Rust workspace 位于 `src-tauri/`（`crates/core` 文件系统内核、`crates/platform` 系统集成、`crates/app` Tauri commands + 前端资源），复用 `public/` 原生前端，不再需要 Node 进程。原先的 **Node.js 本地服务 + 浏览器** 形态仍保留为回退方案（`server.js` + `package.json`）。关于是否应该用 Rust 重写、如何迁移到 Tauri 2，以及 Rust 开发环境、依赖与资源占用，见 [docs/rust-tauri.md](docs/rust-tauri.md)，下文也给出结论摘要。
 
 > **云电脑构建 / 继续开发**：请先阅读 [STATUS.md](STATUS.md)（当前进度、已确定路线、环境安装清单、磁盘占用、Phase 0–4 任务与交接注意事项）。
 
@@ -16,7 +16,22 @@
 | 快速查看 | 设置面板 |
 | ![快速查看](docs/screenshots/quicklook.png) | ![设置面板](docs/screenshots/settings.png) |
 
-## 快速开始
+## 快速开始（Tauri 2 桌面版）
+
+Windows 前置：Rust stable + `x86_64-pc-windows-msvc` target、Visual Studio Build Tools 2022（“使用 C++ 的桌面开发” + Windows SDK）、Tauri CLI 2（`cargo install tauri-cli --version "^2"`）；WebView2 Runtime 在 Win11 自带，Win10 由安装包内嵌的 Evergreen Bootstrapper 引导安装。
+
+```powershell
+cd src-tauri
+cargo tauri dev                # 开发运行（devUrl 指向 127.0.0.1:4173，需同时 npm start；打包走 frontendDist）
+cargo tauri build              # 发布构建并打 NSIS 安装包（--bundles nsis；前端资源直接嵌入 public/）
+cargo test -p finder-core -p finder-platform   # 内核与平台层单元测试
+```
+
+产物：`src-tauri/target/release/expl.exe` 与 `src-tauri/target/release/bundle/nsis/Expl_0.2.0_x64-setup.exe`。安装包为 per-user（无需管理员），支持升级/卸载，卸载时可清除应用数据。当前未做代码签名，首次运行可能触发 SmartScreen 提示（更多信息 → 仍要运行）。桌面版同样支持 `FINDER_DATA_DIR` 环境变量覆盖数据目录（设置、废纸篓、`tags.json`、`ops.json`）。
+
+> 云主机 Linux 上没有 MSVC 链接器，无法直接产出 Windows 安装包；可在 Linux 上执行 `cargo tauri build --debug --no-bundle` 验证壳与前端，再在 Windows 真机执行上面的 `cargo tauri build` 出安装包。
+
+## 快速开始（Node Web 回退版）
 
 要求：Node.js 18 及以上（已在 Windows 上的 Node.js v22.23.4 验证），以及任意现代浏览器（Chrome / Edge / Safari / Firefox）。
 
