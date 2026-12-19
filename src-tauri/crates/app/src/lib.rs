@@ -9,10 +9,124 @@ use finder_core::pathutil::normalize_path;
 use finder_core::{tags, trash, CoreError, CoreResult, APP_NAME};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
 
 mod jobs;
 mod watch;
+mod window_state;
+
+/// 由命令行参数解析出的启动目标：由 Windows Shell / 快捷方式把文件夹传进来时使用。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupTarget {
+    pub directory: String,
+    pub select: Option<String>,
+}
+
+/// 拆分 Windows 命令行（跳过 argv[0]）。Explorer 传盘符根目录时会给出 `"F:\"`，
+/// 标准 CRT 解析会把 `\"` 当成转义引号而得到 `F:"`，这里把“引用内末尾的 `\"`”
+/// 视为路径结尾的反斜杠 + 闭合引号。
+fn parse_windows_cmdline(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' => {
+                if chars.peek() == Some(&'"') {
+                    let mut clone = chars.clone();
+                    clone.next();
+                    let after = clone.peek().copied();
+                    let closes_quote = in_quotes
+                        && (after.is_none() || after.map(|x| x.is_whitespace()).unwrap_or(false));
+                    chars.next(); // consume the quote
+                    if closes_quote {
+                        cur.push('\\');
+                        in_quotes = false;
+                    } else {
+                        cur.push('"');
+                    }
+                    has_token = true;
+                } else {
+                    cur.push('\\');
+                    has_token = true;
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
+}
+
+fn startup_args() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        unsafe {
+            let ptr = windows_sys::Win32::System::Environment::GetCommandLineW();
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let raw = std::ffi::OsString::from_wide(slice)
+                .to_string_lossy()
+                .into_owned();
+            parse_windows_cmdline(&raw).into_iter().skip(1).collect()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::args_os()
+            .skip(1)
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+/// 解析启动参数：取第一个存在的绝对路径；目录直接打开，文件则打开所在目录并选中它。
+/// 忽略 `::{CLSID}` / `shell:` 等虚拟地址以及以 `-` 开头的开关。
+fn detect_startup_target() -> Option<StartupTarget> {
+    for raw in startup_args() {
+        let s = raw.trim().to_string();
+        if s.is_empty() || s.starts_with('-') { continue; }
+        let lower = s.to_ascii_lowercase();
+        if s.starts_with("::") || lower.starts_with("shell:") || lower.starts_with("::{") { continue; }
+        let Ok(p) = normalize_path(&s) else { continue };
+        let path = std::path::Path::new(&p);
+        if path.is_dir() {
+            return Some(StartupTarget { directory: p, select: None });
+        }
+        if path.is_file() {
+            let dir = finder_core::pathutil::dirname(&p);
+            if std::path::Path::new(&dir).is_dir() {
+                return Some(StartupTarget { directory: dir, select: Some(p) });
+            }
+        }
+    }
+    None
+}
 
 /// 全局应用状态：数据目录（`FINDER_DATA_DIR` 或 `~/.macfinder`）+ 变更类操作的串行锁
 /// （对应 server.js 的 `withMutationLock`）。
@@ -24,6 +138,10 @@ pub struct AppState {
     watcher: Arc<Mutex<Option<watch::WatchHandle>>>,
     /// 后台任务注册表（Phase 3：复制/移动/删除的进度与取消）。
     jobs: Arc<jobs::JobManager>,
+    /// 主窗口位置/大小记忆。
+    window_tracker: window_state::WindowTracker,
+    /// Shell 传入的启动路径（若由文件夹关联启动 Expl）。
+    startup_target: Option<StartupTarget>,
 }
 
 impl AppState {
@@ -33,6 +151,8 @@ impl AppState {
             mutation: Arc::new(Mutex::new(())),
             watcher: Arc::new(Mutex::new(None)),
             jobs: Arc::new(jobs::JobManager::new()),
+            window_tracker: window_state::WindowTracker::new(),
+            startup_target: detect_startup_target(),
         }
     }
 
@@ -496,7 +616,7 @@ async fn api_watch(
 /* ------------------------------------------------------------------ */
 
 /// 启动一个后台任务；`kind` ∈ `paste` / `trash` / `trash_delete` / `trash_empty`，返回 `{ id }`。
-/// 之后通过 `finder-job` 事件或 `api_job_get` 查进度/结果，`api_job_cancel` 取消。
+/// 之后通过 `finder-job` 事件或 `api_job_get` 查进度/结果，`api_job_pause` / `api_job_resume` / `api_job_cancel` 控制。
 #[tauri::command]
 async fn api_job_start(
     app: tauri::AppHandle,
@@ -526,6 +646,18 @@ fn api_job_cancel(state: State<'_, AppState>, id: String) -> Result<OkResult, St
 }
 
 #[tauri::command]
+fn api_job_pause(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<OkResult, String> {
+    state.jobs.pause(&app, &id)?;
+    Ok(OkResult { ok: true })
+}
+
+#[tauri::command]
+fn api_job_resume(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<OkResult, String> {
+    state.jobs.resume(&app, &id)?;
+    Ok(OkResult { ok: true })
+}
+
+#[tauri::command]
 fn api_job_list(state: State<'_, AppState>) -> Result<Vec<jobs::JobInfo>, String> {
     Ok(state.jobs.list())
 }
@@ -537,10 +669,73 @@ async fn api_journal(state: State<'_, AppState>) -> Result<Vec<finder_core::jour
     kernel(move || Ok(finder_core::journal::load_journal(st.data_dir()))).await
 }
 
+/// 命令行启动目标（由 Windows Shell 覆盖关联传入的文件夹/文件）。
+#[tauri::command]
+fn api_startup_target(state: State<'_, AppState>) -> Option<StartupTarget> {
+    state.startup_target.clone()
+}
+
+/// 查询“覆盖系统文件资源管理器”设置状态。
+#[tauri::command]
+async fn api_shell_override_status(
+    state: State<'_, AppState>,
+) -> Result<finder_platform::ShellOverrideStatus, String> {
+    let dir = (*state.data_dir).clone();
+    kernel(move || finder_platform::shell_override_status(&dir).map_err(CoreError::new)).await
+}
+
+/// 启用/关闭“覆盖系统文件资源管理器”（写入/恢复当前用户注册表关联）。
+#[tauri::command]
+async fn api_set_shell_override(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<finder_platform::ShellOverrideStatus, String> {
+    let dir = (*state.data_dir).clone();
+    let res = kernel(move || finder_platform::set_shell_override(&dir, enabled).map_err(CoreError::new)).await?;
+    let st = state.inner().clone();
+    note(
+        &st,
+        "shell-override",
+        if enabled { "Enabled: Replace Windows File Explorer" } else { "Disabled: Replace Windows File Explorer" },
+        serde_json::json!({ "enabled": enabled, "exePath": res.exe_path.clone() }),
+    );
+    Ok(res)
+}
+
 /// 启动 Tauri 应用。
 pub fn run() {
+    let app_state = AppState::new();
+    let tracker = app_state.window_tracker.clone();
+    let data_dir = (*app_state.data_dir).clone();
+    let setup_dir = data_dir.clone();
     tauri::Builder::default()
-        .manage(AppState::new())
+        .manage(app_state)
+        .setup(move |app| {
+            // 如果此前开启了系统文件管理器接管，启动时自愈一次（exe 路径变更、注册表被改回等）。
+            let _ = finder_platform::shell_override_status(&setup_dir);
+            if let Some(win) = app.get_webview_window("main") {
+                tracker.restore(&win, &setup_dir);
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" { return; }
+            match event {
+                WindowEvent::Moved(pos) => {
+                    let st = window.state::<AppState>();
+                    st.window_tracker.on_moved(window, PhysicalPosition::new(pos.x, pos.y));
+                }
+                WindowEvent::Resized(size) => {
+                    let st = window.state::<AppState>();
+                    st.window_tracker.on_resized(window, PhysicalSize::new(size.width, size.height));
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    let st = window.state::<AppState>();
+                    st.window_tracker.save_on_close(window, &data_dir);
+                }
+                _ => {}
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             ping,
             api_info,
@@ -567,8 +762,13 @@ pub fn run() {
             api_job_start,
             api_job_get,
             api_job_cancel,
+            api_job_pause,
+            api_job_resume,
             api_job_list,
-            api_journal
+            api_journal,
+            api_startup_target,
+            api_shell_override_status,
+            api_set_shell_override
         ])
         .run(tauri::generate_context!("../../tauri.conf.json"))
         .expect("error while running Expl");

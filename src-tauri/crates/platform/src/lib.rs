@@ -10,10 +10,50 @@
 
 use finder_core::model::{Drive, Favorite, SpecialFolders, SystemInfo};
 use finder_core::pathutil::{basename, dirname, normalize_path, same_path};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_shell;
+
+/// Windows 默认文件管理器接管状态（前端 Settings 页面展示用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellOverrideStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub exe_path: Option<String>,
+    pub note: Option<String>,
+}
+
+/// 查询当前用户的默认文件管理器接管状态（非 Windows 返回 supported=false）。
+#[cfg(windows)]
+pub fn shell_override_status(data_dir: &Path) -> Result<ShellOverrideStatus, String> {
+    win_shell::shell_override_status(data_dir)
+}
+
+/// 启用/关闭接管系统文件资源管理器（Windows 用户级注册表，关闭时恢复原值）。
+#[cfg(windows)]
+pub fn set_shell_override(data_dir: &Path, enabled: bool) -> Result<ShellOverrideStatus, String> {
+    win_shell::set_shell_override(data_dir, enabled)
+}
+
+#[cfg(not(windows))]
+pub fn shell_override_status(_data_dir: &Path) -> Result<ShellOverrideStatus, String> {
+    Ok(ShellOverrideStatus {
+        supported: false,
+        enabled: false,
+        exe_path: None,
+        note: Some("Replacing File Explorer is only available on Windows.".to_string()),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn set_shell_override(_data_dir: &Path, _enabled: bool) -> Result<ShellOverrideStatus, String> {
+    Err("Replacing File Explorer is only available on Windows.".to_string())
+}
 
 /// 当前编译目标的平台名（`linux` / `windows` / `macos` 等）。
 pub fn platform_name() -> &'static str {

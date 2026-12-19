@@ -20,7 +20,7 @@ use crate::{CoreError, CoreResult};
 use std::fs;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 大文件复制分块大小（也是取消响应粒度）。
@@ -35,10 +35,13 @@ pub const PROGRESS_INTERVAL_MS: u64 = 0;
 /* 取消令牌 / 进度                                                     */
 /* ------------------------------------------------------------------ */
 
-/// 跨线程取消令牌（`cancel()` 可在任意线程调用）。
+/// 跨线程控制令牌：`cancel()` / `pause()` / `resume()` 可在任意线程调用。
+/// 工作线程在分块与条目边界调用 [`CancelToken::wait_if_paused`]：暂停时阻塞等待（不消耗 CPU），
+/// `resume()` 后继续；`cancel()` 会立即唤醒暂停中的等待并返回「已取消」。
 #[derive(Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    paused: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl CancelToken {
@@ -47,9 +50,34 @@ impl CancelToken {
     }
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
+        // 唤醒可能正阻塞在 wait_if_paused 的工作线程，让它尽快看到取消标志。
+        let _guard = self.paused.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.paused.1.notify_all();
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+    /// 请求暂停：工作线程在下一次检查点阻塞，直到 `resume()` 或 `cancel()`。
+    pub fn pause(&self) {
+        let mut g = self.paused.0.lock().unwrap_or_else(|p| p.into_inner());
+        *g = true;
+    }
+    /// 解除暂停并唤醒等待中的工作线程。
+    pub fn resume(&self) {
+        let mut g = self.paused.0.lock().unwrap_or_else(|p| p.into_inner());
+        *g = false;
+        self.paused.1.notify_all();
+    }
+    pub fn is_paused(&self) -> bool {
+        *self.paused.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// 检查点：若已暂停则阻塞到 `resume()` 或 `cancel()`；返回 `true` 表示应停止（已取消）。
+    pub fn wait_if_paused(&self) -> bool {
+        let mut g = self.paused.0.lock().unwrap_or_else(|p| p.into_inner());
+        while *g && !self.is_cancelled() {
+            g = self.paused.1.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        self.is_cancelled()
     }
 }
 
@@ -85,8 +113,9 @@ impl<'a> Tracker<'a> {
             interval: Duration::from_millis(PROGRESS_INTERVAL_MS),
         }
     }
+    /// 检查点：暂停时先阻塞等待，返回 true 表示已取消（需要停止）。
     fn cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel.wait_if_paused()
     }
     fn emit(&mut self, force: bool) {
         let now = Instant::now();
@@ -396,7 +425,7 @@ pub fn paste_job(
 
     for (src, st, is_dir, skip, counts) in jobs.iter() {
         let _ = st;
-        if cancel.is_cancelled() {
+        if cancel.wait_if_paused() {
             cancelled = true;
             break;
         }
@@ -508,7 +537,7 @@ pub fn trash_job(
     let mut counter = 0u64;
     let mut cancelled = false;
     for (p, base, st, counts) in planned {
-        if cancel.is_cancelled() {
+        if cancel.wait_if_paused() {
             cancelled = true;
             break;
         }
@@ -595,7 +624,7 @@ pub fn delete_from_trash_job(
     let mut cancelled = false;
     for e in entries {
         if ids.iter().any(|id| id == &e.id) {
-            if cancel.is_cancelled() {
+            if cancel.wait_if_paused() {
                 cancelled = true;
                 keep.push(e);
                 continue;
@@ -665,7 +694,7 @@ pub fn empty_trash_job(
     let mut removed = 0u64;
     let mut cancelled = false;
     for name in &names {
-        if cancel.is_cancelled() {
+        if cancel.wait_if_paused() {
             cancelled = true;
             failed.push(name.clone());
             continue;
@@ -812,6 +841,119 @@ mod tests {
         .unwrap();
         assert!(res2.cancelled && res2.results.is_empty());
         assert!(src.exists(), "pre-cancelled cut must not touch source");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_token_pause_blocks_until_resume_or_cancel() {
+        let token = CancelToken::new();
+        assert!(!token.is_paused());
+        token.pause();
+        assert!(token.is_paused());
+        token.resume();
+        assert!(!token.is_paused());
+
+        // 暂停中：wait_if_paused 阻塞；resume 后返回 false
+        token.pause();
+        let t = token.clone();
+        let h = std::thread::spawn(move || t.wait_if_paused());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!h.is_finished(), "paused token must block the wait");
+        token.resume();
+        assert!(!h.join().unwrap(), "resumed token is not cancelled");
+
+        // 暂停中取消：cancel 立即唤醒并返回 true
+        token.pause();
+        let t = token.clone();
+        let h = std::thread::spawn(move || t.wait_if_paused());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!h.is_finished());
+        token.cancel();
+        assert!(h.join().unwrap(), "cancel wakes paused wait and reports cancelled");
+    }
+
+    #[test]
+    fn paste_copy_pause_blocks_worker_until_resume() {
+        if is_windows() { return; }
+        let root = tmp("paste-pause");
+        let data = root.join(".macfinder");
+        let src = root.join("paused.bin");
+        fs::write(&src, vec![5u8; 4 * 1024 * 1024]).unwrap();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let cancel = CancelToken::new();
+        let c_cb = cancel.clone();
+        let c_res = cancel.clone();
+        let mut paused_once = false;
+        let mut cb = |s: &ProgressSnapshot| {
+            if s.bytes_done > 0 && !paused_once {
+                paused_once = true;
+                c_cb.pause();
+                let t = c_res.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    t.resume();
+                });
+            }
+        };
+        let started = Instant::now();
+        let res = paste_job(
+            &[src.to_string_lossy().into_owned()],
+            &work.to_string_lossy(),
+            "copy",
+            &data,
+            &cancel,
+            &mut cb,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(paused_once, "progress callback should have fired");
+        assert!(!res.cancelled, "paused job resumed and completed, not cancelled");
+        assert!(elapsed >= Duration::from_millis(110), "worker should have blocked while paused; elapsed={elapsed:?}");
+        assert_eq!(fs::read(work.join("paused.bin")).unwrap().len(), 4 * 1024 * 1024);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paste_copy_pause_then_cancel_cleans_partial() {
+        if is_windows() { return; }
+        let root = tmp("paste-pause-cancel");
+        let data = root.join(".macfinder");
+        let src = root.join("big.bin");
+        fs::write(&src, vec![3u8; 4 * 1024 * 1024]).unwrap();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let cancel = CancelToken::new();
+        let c_cb = cancel.clone();
+        let c_cancel = cancel.clone();
+        let mut paused_once = false;
+        let mut cb = |s: &ProgressSnapshot| {
+            if s.bytes_done > 0 && !paused_once {
+                paused_once = true;
+                c_cb.pause();
+                let t = c_cancel.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    t.cancel();
+                });
+            }
+        };
+        let res = paste_job(
+            &[src.to_string_lossy().into_owned()],
+            &work.to_string_lossy(),
+            "copy",
+            &data,
+            &cancel,
+            &mut cb,
+        )
+        .unwrap();
+        assert!(paused_once);
+        assert!(res.cancelled, "cancel during pause must wake and cancel");
+        assert!(res.results.is_empty());
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "partial copy must be cleaned");
+        assert_eq!(fs::metadata(&src).unwrap().len(), 4 * 1024 * 1024);
         let _ = fs::remove_dir_all(&root);
     }
 

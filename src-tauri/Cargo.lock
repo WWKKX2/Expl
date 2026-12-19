@@ -748,6 +748,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -764,6 +765,8 @@ version = "0.2.0"
 dependencies = [
  "finder-core",
  "libc",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

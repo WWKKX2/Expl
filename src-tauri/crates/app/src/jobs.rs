@@ -1,7 +1,9 @@
 //! 后台任务队列（Phase 3）：把耗时的变更操作（复制/移动、移入回收站、彻底删除、清空回收站）
-//! 放到独立工作线程执行，前台不必等待；通过 `finder-job` 事件推送进度，可随时取消。
+//! 放到独立工作线程执行，前台不必等待；通过 `finder-job` 事件推送进度，可随时暂停 / 继续 / 取消。
 //!
 //! - 注册表 [`JobManager`] 挂在 `AppState.jobs`；每个任务持有 [`CancelToken`]、最新 [`JobInfo`]。
+//! - 暂停（`paused: true`）时状态仍为 `running`，工作线程阻塞在分块/条目检查点；`resume` 继续，
+//!   `cancel` 会唤醒暂停并取消。
 //! - 工作线程全程持有全局变更锁 `AppState.mutation`：任务执行期间其它变更类命令会排队等待，
 //!   保持与同步命令一致的串行语义；查询类命令（列表/预览/搜索）不受影响。
 //! - 终态：`done`（成功）、`cancelled`（被取消，`result` 里可能带已完成的部分结果）、`failed`（出错）。
@@ -31,6 +33,8 @@ pub struct JobInfo {
     pub kind: String,
     /// `running` | `done` | `cancelled` | `failed`
     pub state: String,
+    /// 仅在 `state == "running"` 时有意义：true 表示工作线程已暂停在检查点
+    pub paused: bool,
     pub items_done: u64,
     pub items_total: u64,
     pub bytes_done: u64,
@@ -153,6 +157,7 @@ impl JobManager {
             id: id.clone(),
             kind: kind.clone(),
             state: "running".to_string(),
+            paused: false,
             items_done: 0,
             items_total: 0,
             bytes_done: 0,
@@ -211,7 +216,7 @@ impl JobManager {
             .collect()
     }
 
-    /// 请求取消一个运行中的任务（对已结束的任务是无害的 no-op）。
+    /// 请求取消一个运行中的任务（对已结束的任务是无害的 no-op；暂停中的任务会被立即唤醒并取消）。
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let reg = lock(&self.reg);
         let rec = reg
@@ -219,6 +224,46 @@ impl JobManager {
             .get(id)
             .ok_or_else(|| "The task can’t be found.".to_string())?;
         rec.cancel.cancel();
+        let mut i = lock(&rec.info);
+        i.paused = false;
+        Ok(())
+    }
+
+    /// 暂停一个运行中的任务：工作线程在下一次检查点阻塞；幂等。
+    pub fn pause(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let reg = lock(&self.reg);
+        let rec = reg
+            .jobs
+            .get(id)
+            .ok_or_else(|| "The task can’t be found.".to_string())?;
+        {
+            let mut i = lock(&rec.info);
+            if i.state != "running" {
+                return Err("The task is no longer running.".to_string());
+            }
+            i.paused = true;
+        }
+        rec.cancel.pause();
+        emit_info(app, &rec.info);
+        Ok(())
+    }
+
+    /// 恢复一个已暂停的任务；幂等（对未暂停的运行中任务也是无害的）。
+    pub fn resume(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let reg = lock(&self.reg);
+        let rec = reg
+            .jobs
+            .get(id)
+            .ok_or_else(|| "The task can’t be found.".to_string())?;
+        {
+            let mut i = lock(&rec.info);
+            if i.state != "running" {
+                return Err("The task is no longer running.".to_string());
+            }
+            i.paused = false;
+        }
+        rec.cancel.resume();
+        emit_info(app, &rec.info);
         Ok(())
     }
 }
@@ -408,6 +453,7 @@ fn run_job(
         i.state = state;
         i.result = result;
         i.error = error;
+        i.paused = false;
         i.finished_at = Some(now_ms());
     }
     emit_info(&app, &info);
