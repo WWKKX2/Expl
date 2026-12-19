@@ -22,6 +22,10 @@ jobs:
         run: node --check server.js
       - name: Check public/js/app.js
         run: node --input-type=module --check < public/js/app.js
+      - name: Check demo backend and Pages build
+        run: |
+          node --check site-demo/demo-backend.js
+          node scripts/build-pages.mjs
 
   rust:
     name: Rust (finder-core / finder-platform 测试)

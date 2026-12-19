@@ -1,6 +1,7 @@
 # Expl — 仿 macOS Finder 的本地文件管理器
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Live Demo](https://img.shields.io/badge/demo-GitHub%20Pages-2ea44f.svg)](https://wwkkx2.github.io/Expl/)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#快速开始tauri-2-桌面版)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](src-tauri/Cargo.toml)
@@ -20,6 +21,26 @@
 | ![画廊视图](docs/screenshots/gallery-view.png) | ![深色模式](docs/screenshots/dark-mode.png) |
 | 快速查看 | 设置面板 |
 | ![快速查看](docs/screenshots/quicklook.png) | ![设置面板](docs/screenshots/settings.png) |
+
+## 在线演示（GitHub Pages）
+
+**<https://wwkkx2.github.io/Expl/>**
+
+GitHub Pages 只能托管静态文件，无法运行 Node 服务（`server.js`）。因此 Pages 上部署的是 **静态演示版**：
+
+- 前端仍是完整的 `public/`（四视图、快速查看、搜索、标签、废纸篓、明暗主题等全部可用）
+- 浏览器内的 `site-demo/demo-backend.js` 接管 `/api/*`，文件系统来自仓库自带的 `demo-folder/`（挂载在虚拟路径 `/Users/demo`）
+- 新建、重命名、复制、移动、废纸篓、标签等写操作在内存中生效，**刷新页面即恢复初始状态**；不读写访问者电脑上的真实文件
+- 真实的本地文件能力请使用 Tauri 桌面版，或在本机运行 Node Web 版（见下文）
+
+本地预览 Pages 产物：
+
+```bash
+npm run build:pages     # 生成 pages-dist/
+# 把 pages-dist/ 作为站点根目录（或挂在 /Expl/ 子路径）起一个静态服务器即可
+```
+
+部署由 [.github/workflows/pages.yml](.github/workflows/pages.yml) 在推送到 `main` 时自动完成：安装 Node → `node scripts/build-pages.mjs` → 上传并发布 Pages。仓库需要在 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。
 
 ## 快速开始（Tauri 2 桌面版）
 
@@ -167,9 +188,16 @@ macOS 快捷键标签（`⌘`）保留用于还原视觉；在 Windows / Linux �
 │  ├─ fonts/inter-var.woff2   # 界面字体（离线可用）
 │  └─ vendor/                 # 离线第三方库：pdf.js、mammoth.js（Quick Look 用）
 ├─ demo-folder/               # 体验用示例目录（文档、图片、嵌套工程文件夹）
-├─ scripts/                   # 云主机环境恢复脚本、图标生成脚本
+├─ site-demo/
+│  └─ demo-backend.js         # GitHub Pages 静态演示用的浏览器内 /api/* 模拟后端
+├─ scripts/
+│  ├─ build-pages.mjs         # 构建 Pages 演示站 → pages-dist/（不提交）
+│  ├─ cloud-setup.sh          # 云主机环境恢复脚本
+│  └─ make-icon.py            # 应用图标生成脚本
 ├─ docs/                      # 各阶段报告、rust-tauri 评估、screenshots/ 截图
-├─ .github/workflows/ci.yml   # CI：前端语法检查 + finder-core/platform 单测
+├─ .github/workflows/
+│  ├─ ci.yml                  # CI：前端语法检查 + finder-core/platform 单测
+│  └─ pages.yml               # 推送到 main 时构建并发布 GitHub Pages 演示站
 ├─ LICENSE                    # MIT
 ├─ README.md
 └─ STATUS.md                  # 项目状态与交接文档（最新进度以此为准）

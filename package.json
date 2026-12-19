@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "start:noopen": "node server.js --no-open"
+    "start:noopen": "node server.js --no-open",
+    "build:pages": "node scripts/build-pages.mjs"
   },
   "engines": {
     "node": ">=18"

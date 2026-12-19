@@ -7,6 +7,9 @@ package-lock.json
 # 本地分发产物（Windows 安装包等，不进 Git）
 dist/
 
+# GitHub Pages 构建产物（由 scripts/build-pages.mjs 生成，CI 中重建）
+pages-dist/
+
 # 环境变量与本地密钥
 .env
 .env.*
