@@ -1,0 +1,4044 @@
+/* ==========================================================================
+   Mac Finder Clone — client application
+   ========================================================================== */
+
+import {
+  injectSprite, glyph, appIcon, fileIcon, iconIdForItem, fallbackSvg, appleLogo, calendarIcon, DOCK_APPS,
+} from './icons.js';
+
+/* ------------------------------------------------------------------ */
+/* Tiny helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const TAG_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'gray'];
+const TAG_LABELS = { red: 'Red', orange: 'Orange', yellow: 'Yellow', green: 'Green', blue: 'Blue', purple: 'Purple', gray: 'Gray' };
+const VIEW_KEYS = ['icon', 'list', 'column', 'gallery'];
+const VIEW_LABELS = { icon: 'as Icons', list: 'as List', column: 'as Columns', gallery: 'as Gallery' };
+const SPECIAL_GLYPH = {
+  home: 'home', desktop: 'desktop', documents: 'documents', downloads: 'downloads',
+  pictures: 'photos', music: 'music', videos: 'videos', applications: 'apps',
+};
+const PREFS_KEY = 'macfinder.prefs.v1';
+const LOCATION_KEY = 'macfinder.location.v1';
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
+function normKey(p) { return state.info && state.info.platform === 'win32' ? String(p).toLowerCase() : String(p); }
+function samePath(a, b) { return !!a && !!b && normKey(a) === normKey(b); }
+function plural(n, one) { return `${n} ${n === 1 ? one : one + 's'}`; }
+function isMacPlatform() { return state.info && state.info.platform === 'darwin'; }
+function revealLabel() { return state.info && state.info.platform === 'win32' ? 'Reveal in File Explorer' : 'Reveal in Finder'; }
+
+/* ------------------------------------------------------------------ */
+/* Formatting                                                          */
+/* ------------------------------------------------------------------ */
+
+function formatBytes(n) {
+  n = Number(n) || 0;
+  if (n <= 0) return 'Zero bytes';
+  if (n < 1000) return `${n} ${n === 1 ? 'byte' : 'bytes'}`;
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = n / 1000;
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) { v /= 1000; i += 1; }
+  return `${v >= 100 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+}
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAYS_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+function formatTime(ms) {
+  const d = new Date(ms);
+  let h = d.getHours();
+  const m = String(d.getMinutes()).padStart(2, '0');
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h %= 12;
+  if (h === 0) h = 12;
+  return `${h}:${m} ${ap}`;
+}
+function sameDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+function formatDate(ms) {
+  if (!ms) return '--';
+  const d = new Date(ms);
+  const now = new Date();
+  const t = formatTime(ms);
+  if (sameDay(d, now)) return `Today at ${t}`;
+  const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameDay(d, y)) return `Yesterday at ${t}`;
+  return `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()} at ${t}`;
+}
+function formatFullDate(ms) {
+  if (!ms) return '--';
+  const d = new Date(ms);
+  return `${DAYS_LONG[d.getDay()]}, ${MONTHS_LONG[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()} at ${formatTime(ms)}`;
+}
+function clockText(now) {
+  const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][now.getDay()];
+  let h = now.getHours();
+  const m = String(now.getMinutes()).padStart(2, '0');
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h %= 12;
+  if (h === 0) h = 12;
+  return `${wd} ${MONTHS_SHORT[now.getMonth()]} ${now.getDate()}  ${h}:${m} ${ap}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Paths                                                               */
+/* ------------------------------------------------------------------ */
+
+function driveForPath(p) {
+  const k = normKey(p);
+  return (state.info && state.info.drives || []).find((d) => normKey(d.path) === k) || null;
+}
+function driveNameForPath(p) {
+  const d = driveForPath(p);
+  return d ? d.name : p;
+}
+function pathParts(abs) {
+  const sep = (state.info && state.info.sep) || '\\';
+  const s = String(abs || '');
+  const parts = [];
+  if (sep === '\\') {
+    const m = /^([A-Za-z]:)[\\/]?(.*)$/.exec(s);
+    if (!m) return [{ path: s, name: s }];
+    const root = `${m[1]}\\`;
+    parts.push({ path: root, name: driveNameForPath(root) });
+    const rest = m[2].split(/[\\/]+/).filter(Boolean);
+    let cur = root;
+    for (const seg of rest) {
+      cur = cur.endsWith('\\') ? cur + seg : `${cur}\\${seg}`;
+      parts.push({ path: cur, name: seg });
+    }
+    return parts;
+  }
+  parts.push({ path: '/', name: isMacPlatform() ? 'Macintosh HD' : 'Computer' });
+  let cur = '';
+  for (const seg of s.split('/').filter(Boolean)) {
+    cur += `/${seg}`;
+    parts.push({ path: cur, name: seg });
+  }
+  return parts;
+}
+function specialForPath(p) {
+  const sf = (state.info && state.info.specialFolders) || {};
+  for (const [k, v] of Object.entries(sf)) if (v && samePath(v, p)) return k;
+  return null;
+}
+function parentDirOf(p) {
+  const parts = pathParts(p);
+  if (parts.length <= 1) return null;
+  return parts[parts.length - 2].path;
+}
+function joinPath(dir, name) {
+  const sep = (state.info && state.info.sep) || '\\';
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+function isSameOrInside(child, parent) {
+  const c = normKey(child);
+  let p = normKey(parent);
+  if (c === p) return true;
+  const sep = (state.info && state.info.sep) || '\\';
+  if (!p.endsWith(sep)) p += sep;
+  return c.startsWith(p);
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistent preferences                                              */
+/* ------------------------------------------------------------------ */
+
+const DEFAULT_PREFS = {
+  theme: 'auto', view: 'icon', sortKey: 'name', sortDir: 'asc', showHidden: false,
+  showPathbar: true, showSidebar: true, sidebarWidth: 222, keepFoldersTop: true,
+};
+function loadPrefs() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+    return { ...DEFAULT_PREFS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+  } catch { return { ...DEFAULT_PREFS }; }
+}
+const prefs = loadPrefs();
+function savePrefs() {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({
+      theme: state.theme, view: state.view, sortKey: state.sortKey, sortDir: state.sortDir,
+      showHidden: state.showHidden, showPathbar: state.showPathbar, showSidebar: state.showSidebar,
+      sidebarWidth: state.sidebarWidth, keepFoldersTop: state.keepFoldersTop,
+    }));
+  } catch { /* ignore */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Application state                                                   */
+/* ------------------------------------------------------------------ */
+
+const state = {
+  info: null,
+  location: { kind: 'folder', path: null },
+  cwd: null,
+  listing: null,
+  error: null,
+  rawItems: [],
+  items: [],
+  selection: new Set(),
+  lastSelected: null,
+  pendingSelect: null,
+  history: [],
+  historyIndex: -1,
+  view: VIEW_KEYS.includes(prefs.view) ? prefs.view : 'icon',
+  sortKey: ['name', 'date', 'size', 'kind'].includes(prefs.sortKey) ? prefs.sortKey : 'name',
+  sortDir: prefs.sortDir === 'desc' ? 'desc' : 'asc',
+  showHidden: !!prefs.showHidden,
+  showPathbar: !!prefs.showPathbar,
+  showSidebar: !!prefs.showSidebar,
+  keepFoldersTop: prefs.keepFoldersTop !== false,
+  sidebarWidth: clamp(Number(prefs.sidebarWidth) || 222, 168, 380),
+  theme: ['auto', 'light', 'dark'].includes(prefs.theme) ? prefs.theme : 'auto',
+  tagMap: new Map(),
+  clipboard: null,
+  cutPaths: new Set(),
+  expanded: new Set(),
+  childCache: new Map(),
+  listRows: [],
+  columnData: null,
+  itemIndex: new Map(),
+  search: { active: false, query: '', base: null, items: [], truncated: false, loading: false, seq: 0 },
+  drag: null,
+  dropTarget: null,
+  loading: false,
+  lastUndo: null,
+  windowState: 'normal',
+  zoomed: false,
+  quickLook: null,
+  typeBuf: { text: '', time: 0 },
+  dragPaths: [],
+  lastRefresh: 0,
+  ui: { wifi: true, bluetooth: false },
+  settings: null,
+};
+
+let refreshSeq = 0;
+let searchTimer = null;
+
+/* DOM references (the module runs after the document has been parsed) */
+const els = {
+  desktop: $('#desktop'),
+  menubar: $('#menubar'),
+  menubarMenus: $('#menubarMenus'),
+  menubarStatus: $('#menubarStatus'),
+  win: $('#finderWindow'),
+  traffic: $('#trafficLights'),
+  sidebar: $('#sidebar'),
+  sidebarContent: $('#sidebarContent'),
+  sidebarResizer: $('#sidebarResizer'),
+  btnSidebar: $('#btnSidebar'),
+  btnBack: $('#btnBack'),
+  btnForward: $('#btnForward'),
+  tbTitle: $('#tbTitle'),
+  tbTitleText: $('#tbTitleText'),
+  viewSwitch: $('#viewSwitch'),
+  btnSort: $('#btnSort'),
+  btnShare: $('#btnShare'),
+  btnTag: $('#btnTag'),
+  btnMore: $('#btnMore'),
+  searchBox: $('#searchBox'),
+  searchInput: $('#searchInput'),
+  searchClear: $('#searchClear'),
+  toolbar: $('#toolbar'),
+  content: $('#content'),
+  bottomBar: $('#bottomBar'),
+  pathbar: $('#pathbar'),
+  statusText: $('#statusText'),
+  dock: $('#dock'),
+  menuRoot: $('#menuRoot'),
+  overlayRoot: $('#overlayRoot'),
+  toastRoot: $('#toastRoot'),
+};
+
+/* ------------------------------------------------------------------ */
+/* Theme                                                               */
+/* ------------------------------------------------------------------ */
+
+const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
+function resolvedTheme() {
+  return state.theme === 'auto' ? (mediaDark.matches ? 'dark' : 'light') : state.theme;
+}
+function applyTheme() {
+  document.documentElement.dataset.theme = resolvedTheme();
+  const cc = $('#ccPopover');
+  if (cc) syncCCPopover(cc);
+}
+function setTheme(theme) {
+  if (!['auto', 'light', 'dark'].includes(theme)) return;
+  state.theme = theme;
+  savePrefs();
+  applyTheme();
+  const seg = state.settings && state.settings.el && state.settings.el.querySelector('.seg[data-seg="theme"]');
+  if (seg) {
+    $$('.seg-btn', seg).forEach((b) => b.classList.toggle('active', b.dataset.value === theme));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* API                                                                 */
+/* ------------------------------------------------------------------ */
+
+async function api(path, { method = 'GET', body, signal } = {}) {
+  const opts = { method, headers: { 'X-Finder-Client': '1' }, signal };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, opts);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    const err = new Error('Can’t reach the Finder service. Is the server still running?');
+    err.status = 0;
+    throw err;
+  }
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `The operation couldn’t be completed. (Error ${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tags cache                                                          */
+/* ------------------------------------------------------------------ */
+
+function setTagMap(tagsObj) {
+  const map = new Map();
+  if (tagsObj && typeof tagsObj === 'object') {
+    for (const [p, list] of Object.entries(tagsObj)) {
+      if (Array.isArray(list) && list.length) map.set(normKey(p), list.filter((t) => TAG_COLORS.includes(t)));
+    }
+  }
+  state.tagMap = map;
+}
+function getTags(path) {
+  if (state.location.kind === 'trash') return [];
+  return state.tagMap.get(normKey(path)) || [];
+}
+async function loadTags() {
+  try {
+    const res = await api('/api/tags');
+    setTagMap(res.tags);
+  } catch { /* ignore */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Toast & undo                                                        */
+/* ------------------------------------------------------------------ */
+
+function showToast(message, { actionLabel = null, onAction = null, duration = 5600 } = {}) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (actionLabel ? '' : ' no-action');
+  const msg = document.createElement('span');
+  msg.className = 'toast-msg';
+  msg.textContent = message;
+  el.appendChild(msg);
+
+  let timer = null;
+  const dismiss = () => {
+    if (!el.isConnected) return;
+    clearTimeout(timer);
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+    if (state.lastUndo && state.lastUndo.toast === el) state.lastUndo = null;
+  };
+  el._dismiss = dismiss;
+
+  if (actionLabel) {
+    const btn = document.createElement('button');
+    btn.className = 'toast-btn';
+    btn.type = 'button';
+    btn.textContent = actionLabel;
+    btn.addEventListener('click', async () => {
+      dismiss();
+      try { await onAction(); } catch (err) { openAlert('The operation couldn’t be completed.', err.message); }
+    });
+    el.appendChild(btn);
+  }
+  els.toastRoot.appendChild(el);
+  while (els.toastRoot.children.length > 3) els.toastRoot.firstElementChild.remove();
+  timer = setTimeout(dismiss, duration);
+  if (actionLabel && onAction) {
+    state.lastUndo = {
+      toast: el,
+      run: async () => { dismiss(); await onAction(); },
+    };
+  }
+  return el;
+}
+
+async function undoLast() {
+  if (!state.lastUndo) return;
+  const fn = state.lastUndo.run;
+  try { await fn(); } catch (err) { openAlert('The operation couldn’t be completed.', err.message); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Overlay / modal plumbing                                            */
+/* ------------------------------------------------------------------ */
+
+const modalStack = [];
+
+function createOverlayLayer(cardHtml, { clearScrim = false } = {}) {
+  const layer = document.createElement('div');
+  layer.className = 'overlay-layer' + (clearScrim ? ' clear-scrim' : '');
+  layer.innerHTML = cardHtml;
+  els.overlayRoot.appendChild(layer);
+  return layer;
+}
+
+function topModal() { return modalStack[modalStack.length - 1] || null; }
+
+function registerModal(entry) {
+  modalStack.push(entry);
+  return entry;
+}
+
+function closeModal(entry, { immediate = false } = {}) {
+  if (!entry || entry.closing) return;
+  entry.closing = true;
+  const idx = modalStack.indexOf(entry);
+  if (idx >= 0) modalStack.splice(idx, 1);
+  try { if (entry.onClose) entry.onClose(); } catch (err) { console.error(err); }
+  if (entry.layer) entry.layer.classList.add('closing');
+  setTimeout(() => { if (entry.layer && entry.layer.isConnected) entry.layer.remove(); }, immediate ? 0 : 150);
+}
+
+/* ------------------------------------------------------------------ */
+/* Popup menus (menu bar, context menus, control center)               */
+/* ------------------------------------------------------------------ */
+
+let activePopup = null;
+
+function closePopup() {
+  if (!activePopup) return;
+  const p = activePopup;
+  activePopup = null;
+  if (p.trigger) {
+    p.trigger.classList.remove('open');
+    p.trigger.setAttribute('aria-expanded', 'false');
+  }
+  p.el.remove();
+  if (p.onClose) p.onClose();
+}
+
+function buildPopupItemEl(it) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'menu-item' + (it.danger ? ' danger' : '');
+  b.disabled = !!it.disabled;
+  b.innerHTML = `<span class="mi-check">${it.checked ? glyph('check', 13) : ''}</span>` +
+    `<span class="mi-label">${esc(it.label)}</span>` +
+    `${it.shortcut ? `<span class="mi-shortcut">${esc(it.shortcut)}</span>` : ''}`;
+  if (!it.disabled) {
+    b.addEventListener('click', () => {
+      closePopup();
+      try { if (it.onClick) it.onClick(); } catch (err) { console.error(err); }
+    });
+  }
+  return b;
+}
+
+function buildMenuItems(items) {
+  const frag = document.createDocumentFragment();
+  for (const it of items) {
+    if (!it) continue;
+    if (it.sep) {
+      const d = document.createElement('div');
+      d.className = 'menu-sep';
+      frag.appendChild(d);
+      continue;
+    }
+    frag.appendChild(buildPopupItemEl(it));
+  }
+  return frag;
+}
+
+function openMenuBar(id) {
+  const trigger = $(`.menu-trigger[data-menu="${id}"]`, els.menubarMenus);
+  if (!trigger) return;
+  const items = buildMenu(id);
+  if (!items || !items.length) return;
+  closePopup();
+  const el = document.createElement('div');
+  el.className = 'menu-popup';
+  el.setAttribute('role', 'menu');
+  el.appendChild(buildMenuItems(items));
+  els.menuRoot.appendChild(el);
+  const r = trigger.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  const left = clamp(r.left, 6, window.innerWidth - w - 6);
+  let top = 31;
+  if (top + h > window.innerHeight - 8) top = Math.max(31, window.innerHeight - h - 8);
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+  trigger.classList.add('open');
+  trigger.setAttribute('aria-expanded', 'true');
+  activePopup = { el, trigger, id, type: 'menubar' };
+}
+
+function positionFloating(el, x, y) {
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  const left = clamp(x, 6, Math.max(6, window.innerWidth - w - 6));
+  const top = clamp(y, 6, Math.max(6, window.innerHeight - h - 6));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+}
+
+/**
+ * items: { label, icon, shortcut, disabled, danger, checked, onClick }
+ *      | { sep: true }
+ *      | { tags: { active: string[], onToggle(tag, add) } }
+ */
+function openCtxMenu(items, x, y) {
+  closePopup();
+  const el = document.createElement('div');
+  el.className = 'ctx-menu';
+  el.setAttribute('role', 'menu');
+  for (const it of items) {
+    if (!it) continue;
+    if (it.sep) {
+      const d = document.createElement('div');
+      d.className = 'ctx-sep';
+      el.appendChild(d);
+      continue;
+    }
+    if (it.tags) {
+      const row = document.createElement('div');
+      row.className = 'ctx-tags';
+      const label = document.createElement('span');
+      label.className = 'ctx-tags-label';
+      label.innerHTML = `<span class="ctx-ico">${glyph('tag', 15)}</span>Tags`;
+      const dots = document.createElement('span');
+      dots.className = 'ctx-tag-dots';
+      for (const t of TAG_COLORS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ctx-tag-btn' + (it.tags.active.includes(t) ? ' active' : '');
+        b.dataset.tag = t;
+        b.title = TAG_LABELS[t];
+        b.setAttribute('aria-label', `${TAG_LABELS[t]} tag`);
+        b.innerHTML = glyph('check', 9);
+        b.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const add = !b.classList.contains('active');
+          b.classList.toggle('active', add);
+          try { it.tags.onToggle(t, add); } catch (err) { console.error(err); }
+        });
+        dots.appendChild(b);
+      }
+      row.appendChild(label);
+      row.appendChild(dots);
+      el.appendChild(row);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ctx-item' + (it.danger ? ' danger' : '');
+    b.disabled = !!it.disabled;
+    b.innerHTML = `<span class="ctx-ico">${it.icon ? glyph(it.icon, 15) : ''}</span>` +
+      `<span class="ctx-label">${esc(it.label)}</span>` +
+      `${it.shortcut ? `<span class="ctx-shortcut">${esc(it.shortcut)}</span>` : ''}`;
+    if (!it.disabled) {
+      b.addEventListener('click', () => {
+        closePopup();
+        try { if (it.onClick) it.onClick(); } catch (err) { console.error(err); }
+      });
+    }
+    el.appendChild(b);
+  }
+  document.body.appendChild(el);
+  positionFloating(el, x, y);
+  activePopup = { el, trigger: null, id: 'ctx', type: 'ctx' };
+  return el;
+}
+
+/* ------------------------------------------------------------------ */
+/* Control Center popover                                              */
+/* ------------------------------------------------------------------ */
+
+function ccPopoverHTML() {
+  return `
+    <div class="cc-row">
+      <div class="cc-card">
+        <div class="cc-card-title">${glyph('wifi', 15)}<span>Wi-Fi</span></div>
+        <div class="cc-card-sub" data-cc="wifi-sub"></div>
+      </div>
+      <div class="cc-card">
+        <div class="cc-card-title">${glyph('bluetooth', 15)}<span>Bluetooth</span></div>
+        <div class="cc-card-sub" data-cc="bt-sub"></div>
+      </div>
+    </div>
+    <div class="cc-card">
+      <div class="cc-title">Appearance</div>
+      <div class="cc-seg" data-seg="cc-theme">
+        <button class="cc-seg-btn" type="button" data-value="light">${glyph('sun', 14)}Light</button>
+        <button class="cc-seg-btn" type="button" data-value="dark">${glyph('moon', 14)}Dark</button>
+        <button class="cc-seg-btn" type="button" data-value="auto">Auto</button>
+      </div>
+    </div>
+    <div class="cc-toggles">
+      <button class="cc-toggle" type="button" data-cc-toggle="wifi"><span class="cc-ind"></span>Wi-Fi</button>
+      <button class="cc-toggle" type="button" data-cc-toggle="bluetooth"><span class="cc-ind"></span>Bluetooth</button>
+      <button class="cc-toggle" type="button" data-cc-toggle="hidden"><span class="cc-ind"></span>Hidden Files</button>
+    </div>`;
+}
+
+function syncCCPopover(el) {
+  el = el || $('#ccPopover');
+  if (!el) return;
+  const seg = el.querySelector('[data-seg="cc-theme"]');
+  if (seg) $$('.cc-seg-btn', seg).forEach((b) => b.classList.toggle('active', b.dataset.value === state.theme));
+  const wifiSub = el.querySelector('[data-cc="wifi-sub"]');
+  if (wifiSub) wifiSub.textContent = state.ui.wifi ? 'Home Network' : 'Off';
+  const btSub = el.querySelector('[data-cc="bt-sub"]');
+  if (btSub) btSub.textContent = state.ui.bluetooth ? 'On' : 'Off';
+  $$('[data-cc-toggle]', el).forEach((b) => {
+    const k = b.dataset.ccToggle;
+    const on = k === 'hidden' ? state.showHidden : !!state.ui[k];
+    b.classList.toggle('on', on);
+  });
+}
+
+function toggleCCPopover(trigger) {
+  if (activePopup && activePopup.id === 'cc') { closePopup(); return; }
+  closePopup();
+  const el = document.createElement('div');
+  el.className = 'cc-popover';
+  el.id = 'ccPopover';
+  el.innerHTML = ccPopoverHTML();
+  els.menuRoot.appendChild(el);
+  syncCCPopover(el);
+  activePopup = { el, trigger, id: 'cc', type: 'cc' };
+  el.addEventListener('click', (e) => {
+    const segBtn = e.target.closest('.cc-seg-btn');
+    if (segBtn) { setTheme(segBtn.dataset.value); return; }
+    const tg = e.target.closest('[data-cc-toggle]');
+    if (!tg) return;
+    const k = tg.dataset.ccToggle;
+    if (k === 'hidden') { toggleHidden(); syncCCPopover(el); }
+    else { state.ui[k] = !state.ui[k]; syncCCPopover(el); }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Menu bar + status items                                             */
+/* ------------------------------------------------------------------ */
+
+const MENUBAR_DEFS = [
+  { id: 'apple', apple: true, label: 'Apple' },
+  { id: 'finder', label: 'Finder', bold: true },
+  { id: 'file', label: 'File' },
+  { id: 'edit', label: 'Edit' },
+  { id: 'view', label: 'View' },
+  { id: 'go', label: 'Go' },
+  { id: 'window', label: 'Window' },
+  { id: 'help', label: 'Help' },
+];
+
+function buildMenubar() {
+  els.menubarMenus.innerHTML = MENUBAR_DEFS.map((m) =>
+    `<button class="menu-trigger${m.apple ? ' apple-btn' : ''}${m.bold ? ' bold' : ''}" type="button" data-menu="${m.id}" title="${m.apple ? 'Apple' : esc(m.label)}" aria-haspopup="true" aria-expanded="false">${m.apple ? appleLogo(15) : esc(m.label)}</button>`
+  ).join('');
+  buildMenubarStatus();
+}
+
+function buildMenubarStatus() {
+  els.menubarStatus.innerHTML = `
+    <button class="status-btn" type="button" data-status="search" title="Spotlight Search" aria-label="Search">${glyph('search', 16)}</button>
+    <span class="status-btn" data-status="battery" title="Battery"><svg class="battery-glyph" viewBox="0 0 30 16" aria-hidden="true"><use href="#g-battery"/></svg><span class="battery-pct" id="batteryPct">100%</span></span>
+    <button class="status-btn" type="button" data-status="wifi" title="Wi-Fi" aria-label="Wi-Fi">${glyph('wifi', 17)}</button>
+    <button class="status-btn" type="button" data-status="cc" title="Control Center" aria-label="Control Center">${glyph('control-center', 17)}</button>
+    <span class="status-btn clock" id="menuClock"></span>`;
+  updateClock();
+}
+
+function updateClock() {
+  const el = $('#menuClock');
+  if (el) el.textContent = clockText(new Date());
+}
+
+async function initBattery() {
+  try {
+    if (!navigator.getBattery) return;
+    const b = await navigator.getBattery();
+    const pct = $('#batteryPct');
+    const upd = () => { if (pct) pct.textContent = `${Math.round(b.level * 100)}%`; };
+    upd();
+    b.addEventListener('levelchange', upd);
+  } catch { /* ignore */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Sidebar                                                             */
+/* ------------------------------------------------------------------ */
+
+function buildSidebar() {
+  const info = state.info;
+  let html = '<div class="sb-title">Favorites</div>';
+  for (const f of info.favorites) {
+    html += `<button class="sb-item" type="button" data-nav-kind="folder" data-nav-path="${esc(f.path)}" title="${esc(f.path)}">` +
+      `<span class="sb-ico">${glyph(f.glyph, 17)}</span><span class="sb-label">${esc(f.label)}</span></button>`;
+  }
+  html += '<div class="sb-title">Locations</div>';
+  for (const d of info.drives) {
+    html += `<button class="sb-item" type="button" data-nav-kind="folder" data-nav-path="${esc(d.path)}" title="${esc(d.name)}">` +
+      `<span class="sb-ico">${glyph('drive', 17)}</span><span class="sb-label">${esc(d.name)}</span></button>`;
+  }
+  html += `<button class="sb-item" type="button" data-nav-kind="trash" title="Trash">` +
+    `<span class="sb-ico">${glyph('trash', 17)}</span><span class="sb-label">Trash</span></button>`;
+  html += '<div class="sb-title">Tags</div>';
+  for (const t of TAG_COLORS) {
+    html += `<button class="sb-item" type="button" data-nav-kind="tag" data-nav-tag="${t}" title="${TAG_LABELS[t]}">` +
+      `<span class="sb-ico tag-ico"><span class="tag-dot md tc-${t}"></span></span><span class="sb-label">${TAG_LABELS[t]}</span></button>`;
+  }
+  els.sidebarContent.innerHTML = html;
+  updateSidebarActive();
+}
+
+function updateSidebarActive() {
+  const loc = state.location;
+  $$('.sb-item', els.sidebarContent).forEach((el) => {
+    let on = false;
+    if (el.dataset.navKind === 'tag') on = loc.kind === 'tag' && !state.search.active && loc.tag === el.dataset.navTag;
+    else if (el.dataset.navKind === 'trash') on = loc.kind === 'trash' && !state.search.active;
+    else if (loc.kind === 'folder' && !state.search.active) on = samePath(el.dataset.navPath, state.cwd || loc.path);
+    el.classList.toggle('active', on);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Dock                                                                */
+/* ------------------------------------------------------------------ */
+
+function trashDockIcon() {
+  return appIcon((state.info && state.info.trashCount > 0) ? 'trash-full' : 'trash', 52);
+}
+
+function buildDock() {
+  let html = '';
+  for (const app of DOCK_APPS) {
+    const icon = app.id === 'calendar' ? calendarIcon() : appIcon(app.id, 52);
+    html += `<button class="dock-item${app.id === 'finder' ? ' running' : ''}" type="button" data-app="${app.id}" data-label="${esc(app.label)}" aria-label="${esc(app.label)}">${icon}<span class="dock-dot"></span></button>`;
+  }
+  html += '<div class="dock-sep"></div>';
+  html += `<button class="dock-item" type="button" data-app="trash" data-label="Trash" aria-label="Trash">${trashDockIcon()}<span class="dock-dot"></span></button>`;
+  els.dock.innerHTML = html;
+  updateDockState();
+}
+
+function updateDockState() {
+  const finder = $('[data-app="finder"]', els.dock);
+  if (finder) finder.classList.toggle('running', state.windowState !== 'closed');
+  const trash = $('[data-app="trash"]', els.dock);
+  if (trash) {
+    const full = !!(state.info && state.info.trashCount > 0);
+    if (trash.dataset.full !== String(full)) {
+      trash.dataset.full = String(full);
+      trash.innerHTML = trashDockIcon() + '<span class="dock-dot"></span>';
+    }
+    trash.classList.toggle('running', state.location.kind === 'trash' && state.windowState === 'normal');
+  }
+  const cal = $('[data-app="calendar"]', els.dock);
+  if (cal) {
+    const key = new Date().toDateString();
+    if (cal.dataset.day !== key) {
+      cal.dataset.day = key;
+      cal.innerHTML = calendarIcon() + '<span class="dock-dot"></span>';
+      cal.dataset.label = 'Calendar';
+    }
+  }
+}
+
+function bounceDock(appId) {
+  const el = $(`[data-app="${appId}"]`, els.dock);
+  if (!el) return;
+  el.classList.remove('bounce');
+  void el.offsetWidth;
+  el.classList.add('bounce');
+  setTimeout(() => el.classList.remove('bounce'), 760);
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — shared bits                                             */
+/* ------------------------------------------------------------------ */
+
+function rawUrl(item) {
+  return `/api/raw?path=${encodeURIComponent(item.path)}&v=${Math.floor(item.mtime || 0)}`;
+}
+
+function replaceBrokenThumb(img) {
+  const wrap = img.closest('.thumb-wrap');
+  if (!wrap) return;
+  const id = wrap.dataset.fallbackIcon || 'i-file-generic';
+  const holder = document.createElement('span');
+  holder.innerHTML = fallbackSvg(id);
+  const svg = holder.firstElementChild;
+  if (svg) wrap.replaceWith(svg);
+}
+
+function tagDotsHTML(items) {
+  return items.map((t) => `<span class="tag-dot sm tc-${t}"></span>`).join('');
+}
+
+function isCut(path) { return state.cutPaths.has(normKey(path)); }
+
+function effectiveView() {
+  return state.search.active && state.view === 'column' ? 'list' : state.view;
+}
+
+function rebuildIndex() {
+  const idx = new Map();
+  const add = (arr) => { for (const it of arr || []) if (it && it.path) idx.set(it.path, it); };
+  add(state.items);
+  for (const rows of state.childCache.values()) add(rows);
+  if (state.columnData) for (const col of state.columnData.columns) add(col.raw);
+  state.itemIndex = idx;
+}
+function findItem(path) { return state.itemIndex.get(path) || null; }
+function selectedItems() {
+  const out = [];
+  for (const p of state.selection) { const it = findItem(p); if (it) out.push(it); }
+  return out;
+}
+function selectionInOrder() {
+  const order = visibleOrderedPaths();
+  const sel = state.selection;
+  return order.filter((p) => sel.has(p)).map(findItem).filter(Boolean);
+}
+
+function visibleOrderedPaths() {
+  if (effectiveView() === 'list') return state.listRows.map((r) => r.item.path);
+  return state.items.map((i) => i.path);
+}
+
+function emptyStateHTML() {
+  if (state.error) {
+    const title = state.errorTitle || 'Folder';
+    return `<div class="empty-state"><span class="es-ico">${glyph('alert', 56)}</span>` +
+      `<div class="es-title">Can’t Open “${esc(title)}”</div>` +
+      `<div class="es-sub">${esc(state.error.message || 'The item can’t be found.')}</div>` +
+      `<button class="es-btn" type="button" data-action="go-home">Go to Home</button></div>`;
+  }
+  if (state.search.active) {
+    if (state.search.loading) {
+      return `<div class="empty-state"><div class="ql-loading"></div><div class="es-title">Searching…</div></div>`;
+    }
+    return `<div class="empty-state"><span class="es-ico">${glyph('search', 56)}</span>` +
+      `<div class="es-title">No Results for “${esc(state.search.query)}”</div>` +
+      `<div class="es-sub">Try a new search or check the spelling.</div></div>`;
+  }
+  const loc = state.location;
+  if (loc.kind === 'trash') {
+    return `<div class="empty-state"><span class="es-ico">${glyph('trash', 74)}</span>` +
+      `<div class="es-title">Trash is Empty</div>` +
+      `<div class="es-sub">Items you move to the Trash will appear here.</div></div>`;
+  }
+  if (loc.kind === 'tag') {
+    return `<div class="empty-state"><span class="tag-dot lg tc-${loc.tag}" style="width:48px;height:48px;margin-bottom:8px"></span>` +
+      `<div class="es-title">No Items Tagged ${esc(TAG_LABELS[loc.tag] || '')}</div>` +
+      `<div class="es-sub">Tag files and folders to see them here.</div></div>`;
+  }
+  return `<div class="empty-state">${fileIcon({ isDirectory: true, special: specialForPath(state.cwd) || undefined }, { size: 94 })}` +
+    `<div class="es-title">This folder is empty</div></div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — icon view                                               */
+/* ------------------------------------------------------------------ */
+
+function renderIconView() {
+  const items = state.items;
+  let html = '<div class="view view-icon" data-view="icon"><div class="icon-grid">';
+  for (const item of items) {
+    const selected = state.selection.has(item.path);
+    const tags = getTags(item.path);
+    const tip = state.search.active ? item.path : item.name;
+    html += `<div class="icon-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" ` +
+      `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" data-tip="${esc(tip)}" draggable="true">` +
+      `<div class="icon-thumb">${fileIcon(item, { size: 68, thumb: true })}</div>` +
+      `<div class="icon-label"><span class="icon-name">${esc(item.name)}</span></div>` +
+      `<div class="icon-tags">${tagDotsHTML(tags)}</div>` +
+      `</div>`;
+  }
+  html += '</div></div>';
+  if (!items.length) html += emptyStateHTML();
+  return html;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — list view                                               */
+/* ------------------------------------------------------------------ */
+
+function computeListRows() {
+  const rows = [];
+  const walk = (items, depth) => {
+    for (const item of items) {
+      rows.push({ item, depth });
+      if (item.isDirectory && state.expanded.has(item.path)) {
+        const kids = state.childCache.get(item.path);
+        if (kids) walk(processItems(kids), depth + 1);
+      }
+    }
+  };
+  walk(state.items, 0);
+  state.listRows = rows;
+}
+
+function listHeaderHTML() {
+  const cols = [
+    ['name', 'Name', 'col-name'],
+    ['date', 'Date Modified', 'col-date'],
+    ['size', 'Size', 'col-size'],
+    ['kind', 'Kind', 'col-kind'],
+  ];
+  return '<div class="list-header">' + cols.map(([key, label, cls]) => {
+    const sorted = state.sortKey === key;
+    const arrow = sorted ? `<span class="sort-arrow">${glyph(state.sortDir === 'asc' ? 'chevron-up' : 'chevron-down', 10)}</span>` : '';
+    return `<div class="list-col ${cls}${sorted ? ' sorted' : ''}" data-sort="${key}" role="button" title="Sort by ${esc(label)}">${esc(label)}${arrow}</div>`;
+  }).join('') + '</div>';
+}
+
+function listRowHTML(item, depth, index) {
+  const selected = state.selection.has(item.path);
+  const tags = getTags(item.path);
+  const expanded = item.isDirectory && state.expanded.has(item.path);
+  const date = state.location.kind === 'trash' ? (item.deletedAt || item.mtime) : item.mtime;
+  const size = item.isDirectory ? '--' : formatBytes(item.size);
+  const blank = !item.isDirectory;
+  return `<div class="list-row${index % 2 ? ' alt' : ''}${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}${expanded ? ' is-expanded' : ''}" ` +
+    `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" data-depth="${depth}" style="--depth:${depth}" draggable="true">` +
+    `<div class="cell-name">` +
+      `<button class="disclosure${expanded ? ' open' : ''}${blank ? ' blank' : ''}" type="button" tabindex="-1" data-disc="1" aria-label="${expanded ? 'Collapse' : 'Expand'}">${glyph('chevron-right', 11)}</button>` +
+      `<span class="cell-ico">${fileIcon(item, { size: 18 })}</span>` +
+      `<span class="cell-name-text">${esc(item.name)}</span>` +
+      `<span class="row-tags">${tagDotsHTML(tags)}</span>` +
+    `</div>` +
+    `<div class="cell-date">${esc(formatDate(date))}</div>` +
+    `<div class="cell-size">${esc(size)}</div>` +
+    `<div class="cell-kind">${esc(item.kind || '--')}</div>` +
+  `</div>`;
+}
+
+function renderListView() {
+  computeListRows();
+  const rows = state.listRows;
+  let html = '<div class="view view-list" data-view="list">' + listHeaderHTML() + '<div class="list-body">';
+  for (let i = 0; i < rows.length; i += 1) {
+    html += listRowHTML(rows[i].item, rows[i].depth, i);
+  }
+  html += '</div></div>';
+  if (!rows.length) html += emptyStateHTML();
+  return html;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — column view                                             */
+/* ------------------------------------------------------------------ */
+
+function columnItemHTML(item, cls, virtual) {
+  const tags = getTags(item.path);
+  return `<div class="col-item${cls ? ` ${cls}` : ''}${isCut(item.path) ? ' cut-item' : ''}" ` +
+    `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" draggable="true" title="${esc(item.name)}">` +
+    `<span class="ci-ico">${fileIcon(item, { size: 17 })}</span>` +
+    `<span class="ci-name">${esc(item.name)}</span>` +
+    `<span class="ci-tags">${tagDotsHTML(tags)}</span>` +
+    `<span class="ci-spacer"></span>` +
+    `${item.isDirectory && !virtual ? `<span class="ci-chevron">${glyph('chevron-right', 11)}</span>` : ''}` +
+    `</div>`;
+}
+
+function previewInnerHTML(item) {
+  const tags = getTags(item.path);
+  let art;
+  if (item.isImage) art = `<div class="preview-art">${fileIcon(item, { size: 150, thumb: true })}</div>`;
+  else if (item.isText) art = `<div class="preview-art" data-preview-text="${esc(item.path)}"><div class="ql-loading"></div></div>`;
+  else art = `<div class="preview-art">${fileIcon(item, { size: 128 })}</div>`;
+  return `${art}` +
+    `<h3>${esc(item.name)}</h3>` +
+    `<div class="preview-meta">` +
+      `<div class="pm-row">${esc(item.kind || (item.isDirectory ? 'Folder' : 'Document'))}</div>` +
+      `${item.isDirectory ? '' : `<div class="pm-row">${esc(formatBytes(item.size))}</div>`}` +
+      `<div class="pm-row">${esc(formatDate(item.mtime))}</div>` +
+      `${tags.length ? `<div class="pm-tags">${tags.map((t) => `<span class="tag-dot md tc-${t}"></span>`).join('')}</div>` : ''}` +
+    `</div>` +
+    `<div class="preview-open-hint">Space to Quick Look</div>`;
+}
+
+function renderColumnView() {
+  const cd = state.columnData;
+  const virtual = state.search.active || state.location.kind !== 'folder';
+  let html = '<div class="view view-column" data-view="column">';
+  if (cd) {
+    for (let ci = 0; ci < cd.columns.length; ci += 1) {
+      const col = cd.columns[ci];
+      const isLast = ci === cd.columns.length - 1;
+      const items = isLast ? state.items : processItems(col.raw, {});
+      const childPath = !isLast ? cd.chain[ci + 1].path : null;
+      html += `<div class="col-column" data-col-path="${esc(col.path || '')}">`;
+      for (const item of items) {
+        let cls = '';
+        if (!isLast && childPath && samePath(item.path, childPath)) cls = 'ancestor';
+        else if (state.selection.has(item.path)) cls = 'selected';
+        html += columnItemHTML(item, cls, virtual);
+      }
+      html += '</div>';
+    }
+    const sel = [...state.selection].map(findItem).filter(Boolean);
+    if (sel.length === 1 && !sel[0].isDirectory) {
+      html += `<div class="col-preview" data-preview-path="${esc(sel[0].path)}">${previewInnerHTML(sel[0])}</div>`;
+    }
+  }
+  html += '</div>';
+  if (!state.items.length) html += emptyStateHTML();
+  return html;
+}
+
+function kickPreviewLoads(root) {
+  const holder = root.querySelector('[data-preview-text]');
+  if (holder) loadPreviewText(holder, holder.dataset.previewText);
+}
+
+async function loadPreviewText(holder, path) {
+  try {
+    const res = await api(`/api/text?path=${encodeURIComponent(path)}&max=1400`);
+    if (!holder.isConnected) return;
+    holder.className = 'preview-text-card';
+    holder.removeAttribute('data-preview-text');
+    const pre = document.createElement('pre');
+    pre.textContent = res.text || ' ';
+    holder.innerHTML = '';
+    holder.appendChild(pre);
+  } catch {
+    if (!holder.isConnected) return;
+    holder.removeAttribute('data-preview-text');
+    holder.innerHTML = fileIcon({ category: 'text', isDirectory: false, ext: '' }, { size: 128 });
+  }
+}
+
+async function buildColumnData() {
+  const loc = state.location;
+  if (state.search.active || loc.kind !== 'folder' || !state.cwd) {
+    state.columnData = null;
+    return;
+  }
+  const chain = pathParts(state.cwd);
+  const toFetch = chain.slice(0, -1);
+  const results = await Promise.all(toFetch.map(async (node) => {
+    try {
+      const listing = await api(`/api/list?path=${encodeURIComponent(node.path)}`);
+      return listing.items;
+    } catch { return []; }
+  }));
+  const columns = results.map((raw, i) => ({ path: chain[i].path, raw }));
+  columns.push({ path: state.cwd, raw: state.rawItems });
+  state.columnData = { chain, columns };
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — gallery view                                            */
+/* ------------------------------------------------------------------ */
+
+function gallerySelectedItem() {
+  const hits = state.items.filter((i) => state.selection.has(i.path));
+  if (!hits.length) return null;
+  return hits.find((i) => i.path === state.lastSelected) || hits[0];
+}
+
+function ensureGallerySelection() {
+  if (effectiveView() !== 'gallery' || !state.items.length) return;
+  const hits = state.items.filter((i) => state.selection.has(i.path));
+  if (hits.length) {
+    if (!hits.some((i) => i.path === state.lastSelected)) state.lastSelected = hits[0].path;
+    return;
+  }
+  const first = state.items[0];
+  state.selection = new Set([first.path]);
+  state.lastSelected = first.path;
+}
+
+function galleryMetaHTML(item) {
+  const tags = getTags(item.path);
+  const where = parentDirOf(item.path);
+  const whereName = where ? pathParts(where).slice(-1)[0].name : '--';
+  const rows = [
+    ['Kind', esc(item.kind || (item.isDirectory ? 'Folder' : 'Document'))],
+    ['Size', item.isDirectory ? '--' : esc(formatBytes(item.size))],
+    ['Created', esc(formatDate(item.btime))],
+    ['Modified', esc(formatDate(item.mtime))],
+    ['Where', esc(whereName)],
+  ];
+  if (item.isImage) rows.push(['Dimensions', '<span data-gallery-dims>Reading…</span>']);
+  let html = `<h2 title="${esc(item.path)}">${esc(item.name)}</h2><dl>`;
+  for (const [k, v] of rows) html += `<div class="gm-row"><dt>${k}</dt><dd>${v}</dd></div>`;
+  if (tags.length) {
+    html += `<div class="gm-row"><dt>Tags</dt><dd><span class="gm-tags">${tags.map((t) => `<span class="tag-dot md tc-${t}" title="${TAG_LABELS[t]}"></span>`).join('')}</span></dd></div>`;
+  }
+  html += '</dl>';
+  return html;
+}
+
+function galleryPreviewHTML(item) {
+  let art;
+  if (item.isImage) art = fileIcon(item, { size: 186, thumb: true });
+  else if (item.isText) art = `<div class="gallery-paper" data-gallery-text="${esc(item.path)}"><pre> </pre></div>`;
+  else art = fileIcon(item, { size: 186 });
+  return `<div class="gallery-preview">${art}</div><div class="gallery-meta">${galleryMetaHTML(item)}</div>`;
+}
+
+function renderGalleryView() {
+  const items = state.items;
+  const sel = gallerySelectedItem();
+  let html = '<div class="view view-gallery" data-view="gallery">';
+  html += `<div class="gallery-stage">${sel ? galleryPreviewHTML(sel) : ''}</div>`;
+  html += '<div class="gallery-strip">';
+  for (const item of items) {
+    const selected = !!sel && sel.path === item.path;
+    html += `<div class="strip-item${selected ? ' selected' : ''}${isCut(item.path) ? ' cut-item' : ''}" role="button" ` +
+      `data-path="${esc(item.path)}" data-dir="${item.isDirectory ? '1' : '0'}" draggable="true" title="${esc(item.name)}">` +
+      `<span class="strip-thumb">${fileIcon(item, { size: 42, thumb: true })}</span>` +
+      `<span class="strip-name">${esc(item.name)}</span>` +
+      `</div>`;
+  }
+  html += '</div></div>';
+  if (!items.length) html += emptyStateHTML();
+  return html;
+}
+
+function kickGalleryLoads() {
+  const sel = gallerySelectedItem();
+  if (!sel) return;
+  const textEl = els.content.querySelector('[data-gallery-text]');
+  if (textEl) {
+    api(`/api/text?path=${encodeURIComponent(sel.path)}&max=7000`).then((res) => {
+      if (!textEl.isConnected) return;
+      const cur = gallerySelectedItem();
+      if (!cur || cur.path !== sel.path) return;
+      const pre = textEl.querySelector('pre');
+      if (pre) pre.textContent = res.text || ' ';
+    }).catch(() => {
+      if (!textEl.isConnected) return;
+      textEl.innerHTML = '<div class="ql-loading"></div>';
+    });
+  }
+  const dimsEl = els.content.querySelector('[data-gallery-dims]');
+  if (dimsEl && sel.isImage) {
+    const img = new Image();
+    img.onload = () => {
+      const cur = gallerySelectedItem();
+      if (cur && cur.path === sel.path) {
+        const el = els.content.querySelector('[data-gallery-dims]');
+        if (el) el.textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
+      }
+    };
+    img.onerror = () => { if (dimsEl.isConnected) dimsEl.textContent = 'Unavailable'; };
+    img.src = rawUrl(sel);
+  }
+}
+
+function updateGalleryStage() {
+  const view = els.content.querySelector('.view-gallery');
+  if (!view) return;
+  const stage = view.querySelector('.gallery-stage');
+  const sel = gallerySelectedItem();
+  if (stage) stage.innerHTML = sel ? galleryPreviewHTML(sel) : '';
+  $$('.strip-item', view).forEach((el) => el.classList.toggle('selected', !!sel && el.dataset.path === sel.path));
+  if (sel) {
+    const stripEl = view.querySelector('.strip-item.selected');
+    if (stripEl) stripEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  kickGalleryLoads();
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering — orchestration                                           */
+/* ------------------------------------------------------------------ */
+
+function renderViewHTML() {
+  switch (effectiveView()) {
+    case 'list': return renderListView();
+    case 'column': return renderColumnView();
+    case 'gallery': return renderGalleryView();
+    default: return renderIconView();
+  }
+}
+
+function captureScroll() {
+  const res = [];
+  $$('.view-icon, .list-body, .view-column', els.content).forEach((el) => res.push({ top: el.scrollTop, left: el.scrollLeft }));
+  return res;
+}
+function restoreScroll(saved) {
+  if (!saved) return;
+  const scrollers = $$('.view-icon, .list-body, .view-column', els.content);
+  scrollers.forEach((el, i) => {
+    const s = saved[i];
+    if (s) { el.scrollTop = s.top; el.scrollLeft = s.left; }
+  });
+}
+
+function renderContent({ preserveScroll = false } = {}) {
+  const saved = preserveScroll ? captureScroll() : null;
+  if (effectiveView() === 'gallery' && state.items.length) ensureGallerySelection();
+  rebuildIndex();
+  els.content.innerHTML = renderViewHTML();
+  els.content.dataset.view = effectiveView();
+  if (saved) restoreScroll(saved);
+  if (effectiveView() === 'column') {
+    const viewCol = els.content.querySelector('.view-column');
+    if (viewCol && !saved) viewCol.scrollLeft = viewCol.scrollWidth;
+    const selectedCol = els.content.querySelector('.col-item.selected');
+    if (selectedCol) selectedCol.scrollIntoView({ block: 'nearest' });
+    kickPreviewLoads(els.content);
+  } else if (effectiveView() === 'gallery') {
+    kickGalleryLoads();
+    if (!saved) {
+      const stripEl = els.content.querySelector('.strip-item.selected');
+      if (stripEl) stripEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Sorting & filtering                                                 */
+/* ------------------------------------------------------------------ */
+
+function nameCompare(a, b) {
+  return String(a.name).localeCompare(String(b.name), undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function compareItems(a, b, { foldersTop = state.keepFoldersTop, dir = state.sortDir, key = state.sortKey } = {}) {
+  if (foldersTop && a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+  const sign = dir === 'desc' ? -1 : 1;
+  const isTrash = state.location.kind === 'trash';
+  const dateOf = (it) => (isTrash ? (it.deletedAt || it.mtime || 0) : (it.mtime || 0));
+  let r = 0;
+  if (key === 'date') r = dateOf(a) - dateOf(b);
+  else if (key === 'size') r = (a.size || 0) - (b.size || 0);
+  else if (key === 'kind') r = String(a.kind || '').localeCompare(String(b.kind || ''), undefined, { numeric: true, sensitivity: 'base' });
+  else r = nameCompare(a, b);
+  if (r === 0) r = nameCompare(a, b);
+  return r * sign;
+}
+
+function processItems(raw, opts = {}) {
+  const { foldersTop = state.keepFoldersTop, filterHidden = true } = opts;
+  let arr = raw || [];
+  if (filterHidden && !state.showHidden && !state.search.active) arr = arr.filter((i) => !i.hidden);
+  const ft = state.search.active ? false : foldersTop;
+  return arr.slice().sort((a, b) => compareItems(a, b, { foldersTop: ft }));
+}
+
+function reSortAll() {
+  if (state.search.active) {
+    state.items = processItems(state.search.items, { foldersTop: false, filterHidden: false });
+  } else {
+    state.items = processItems(state.rawItems);
+  }
+}
+
+function setSort(key, dir) {
+  if (!['name', 'date', 'size', 'kind'].includes(key)) return;
+  const nextDir = dir || (state.sortKey === key ? (state.sortDir === 'asc' ? 'desc' : 'asc') : 'asc');
+  state.sortKey = key;
+  state.sortDir = nextDir;
+  savePrefs();
+  reSortAll();
+  pruneSelection();
+  render();
+}
+
+function setView(view) {
+  if (!VIEW_KEYS.includes(view) || state.view === view) return;
+  state.view = view;
+  savePrefs();
+  updateViewSwitch();
+  if (view === 'column' && !state.search.active && state.location.kind === 'folder' && !state.columnData) {
+    buildColumnData().then(() => { if (state.view === 'column') render(); });
+  }
+  if (view === 'list' && state.expanded.size) { /* children are already cached */ }
+  render();
+}
+
+function toggleHidden() {
+  state.showHidden = !state.showHidden;
+  savePrefs();
+  const cc = $('#ccPopover');
+  if (cc) syncCCPopover(cc);
+  reSortAll();
+  state.childCache = new Map(state.childCache); // no-op, raw children are re-filtered on render
+  if (!state.search.active) pruneSelection();
+  render();
+  syncSettingsUI();
+}
+
+/* ------------------------------------------------------------------ */
+/* Loading, errors & refreshing                                        */
+/* ------------------------------------------------------------------ */
+
+function setLoading(b) {
+  state.loading = b;
+  els.content.classList.toggle('is-loading', b);
+  updateStatus();
+}
+
+function handleLoadError(err) {
+  state.error = err || { message: 'Something went wrong.' };
+  const loc = state.location;
+  let name = 'Folder';
+  if (loc.kind === 'folder') name = pathParts(loc.path).slice(-1)[0].name || loc.path;
+  else if (loc.kind === 'trash') name = 'Trash';
+  else if (loc.kind === 'tag') name = TAG_LABELS[loc.tag] || 'Tag';
+  state.errorTitle = name;
+  state.rawItems = [];
+  state.items = [];
+  state.listRows = [];
+  state.columnData = null;
+  state.childCache.clear();
+  state.selection.clear();
+  state.lastSelected = null;
+  state.loading = false;
+  els.content.classList.remove('is-loading');
+  render();
+}
+
+function allVisiblePaths() {
+  const out = new Set(state.items.map((i) => i.path));
+  for (const rows of state.childCache.values()) for (const it of rows) out.add(it.path);
+  if (state.columnData) for (const col of state.columnData.columns) for (const it of col.raw) out.add(it.path);
+  return out;
+}
+
+function pruneSelection() {
+  if (!state.selection.size) {
+    if (state.lastSelected) {
+      const low = new Map([...allVisiblePaths()].map((p) => [normKey(p), p]));
+      state.lastSelected = low.get(normKey(state.lastSelected)) || null;
+    }
+    return;
+  }
+  const valid = allVisiblePaths();
+  const low = new Map([...valid].map((p) => [normKey(p), p]));
+  const next = new Set();
+  for (const p of state.selection) {
+    if (valid.has(p)) next.add(p);
+    else if (low.has(normKey(p))) next.add(low.get(normKey(p)));
+  }
+  state.selection = next;
+  if (state.lastSelected && !next.has(state.lastSelected)) {
+    const m = low.get(normKey(state.lastSelected));
+    state.lastSelected = m || (next.size ? [...next][next.size - 1] : null);
+  }
+}
+
+function applyPendingSelection(paths) {
+  const wanted = new Set((paths || []).map(normKey));
+  const hits = [];
+  for (const p of allVisiblePaths()) if (wanted.has(normKey(p)) && !hits.includes(p)) hits.push(p);
+  if (hits.length) {
+    state.selection = new Set(hits);
+    state.lastSelected = hits[hits.length - 1];
+  }
+}
+
+async function reloadExpanded(seq) {
+  const wanted = state.expanded;
+  if (!wanted.size) { state.childCache.clear(); return; }
+  state.childCache.clear();
+  const next = new Set();
+  let frontier = state.items;
+  for (let depth = 0; depth < 6 && frontier.length; depth += 1) {
+    const dirs = frontier.filter((it) => it.isDirectory && wanted.has(it.path));
+    if (!dirs.length) break;
+    const results = await Promise.all(dirs.map(async (d) => {
+      try {
+        const listing = await api(`/api/list?path=${encodeURIComponent(d.path)}`);
+        return { path: d.path, items: listing.items };
+      } catch { return null; }
+    }));
+    if (seq !== refreshSeq) return;
+    frontier = [];
+    for (const r of results) {
+      if (!r) continue;
+      next.add(r.path);
+      state.childCache.set(r.path, r.items);
+      for (const k of r.items) if (k.isDirectory && wanted.has(k.path)) frontier.push(k);
+    }
+  }
+  state.expanded = next;
+}
+
+async function refresh({ keepSelection = true, pendingSelect = null, silent = false } = {}) {
+  if (!state.info) return;
+  if (state.search.active) {
+    await runSearch(state.search.query, { immediate: true });
+    return;
+  }
+  const seq = ++refreshSeq;
+  setLoading(true);
+  try {
+    let raw = [];
+    const loc = state.location;
+    if (loc.kind === 'folder') {
+      const listing = await api(`/api/list?path=${encodeURIComponent(loc.path)}`);
+      if (seq !== refreshSeq) return;
+      state.listing = listing;
+      state.cwd = listing.path;
+      loc.path = listing.path;
+      raw = listing.items;
+    } else if (loc.kind === 'trash') {
+      const res = await api('/api/trash');
+      if (seq !== refreshSeq) return;
+      raw = res.items;
+      state.listing = null;
+      state.cwd = null;
+      state.info.trashCount = res.items.length;
+    } else if (loc.kind === 'tag') {
+      const res = await api(`/api/tag-files?tag=${encodeURIComponent(loc.tag)}`);
+      if (seq !== refreshSeq) return;
+      raw = res.items;
+      state.listing = null;
+      state.cwd = null;
+    }
+    state.error = null;
+    state.errorTitle = null;
+    state.rawItems = raw;
+    state.items = processItems(raw);
+    state.columnData = null;
+    if (!keepSelection) state.selection.clear();
+    const sel = pendingSelect || state.pendingSelect;
+    state.pendingSelect = null;
+    if (loc.kind === 'folder') {
+      await buildColumnData();
+      if (seq !== refreshSeq) return;
+    }
+    if (state.expanded.size) await reloadExpanded(seq);
+    if (seq !== refreshSeq) return;
+    pruneSelection();
+    if (sel) applyPendingSelection(sel);
+    state.lastRefresh = Date.now();
+    persistLocation();
+    render();
+  } catch (err) {
+    if (seq !== refreshSeq) return;
+    handleLoadError(err);
+  } finally {
+    if (seq === refreshSeq) setLoading(false);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Navigation                                                          */
+/* ------------------------------------------------------------------ */
+
+function normalizeLocator(target) {
+  if (typeof target === 'string') return { kind: 'folder', path: target };
+  if (!target || typeof target !== 'object') return null;
+  if (target.kind === 'folder' && target.path) return { kind: 'folder', path: target.path };
+  if (target.kind === 'trash') return { kind: 'trash' };
+  if (target.kind === 'tag' && TAG_COLORS.includes(target.tag)) return { kind: 'tag', tag: target.tag };
+  return null;
+}
+function locationsEqual(a, b) {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === 'folder') return samePath(a.path, b.path);
+  if (a.kind === 'tag') return a.tag === b.tag;
+  return true;
+}
+function persistLocation() {
+  try { localStorage.setItem(LOCATION_KEY, JSON.stringify(state.location)); } catch { /* ignore */ }
+}
+function readSavedLocation() {
+  try { return normalizeLocator(JSON.parse(localStorage.getItem(LOCATION_KEY) || 'null')); } catch { return null; }
+}
+
+function resetForLocation(loc) {
+  state.location = loc;
+  state.selection = new Set();
+  state.lastSelected = null;
+  state.pendingSelect = null;
+  state.expanded = new Set();
+  state.childCache.clear();
+  state.columnData = null;
+  state.listing = null;
+  state.error = null;
+  state.errorTitle = null;
+  state.rawItems = [];
+  state.items = [];
+  state.listRows = [];
+  state.cwd = loc.kind === 'folder' ? loc.path : null;
+}
+
+async function navigate(target, { push = true, select = null } = {}) {
+  const loc = normalizeLocator(target);
+  if (!loc) return;
+  exitSearch({ silent: true });
+  const changed = !locationsEqual(loc, state.location) || !!state.error;
+  if (push) {
+    const cur = state.history[state.historyIndex];
+    if (!cur || !locationsEqual(cur, loc)) {
+      state.history = state.history.slice(0, state.historyIndex + 1);
+      state.history.push({ ...loc });
+      state.historyIndex = state.history.length - 1;
+    }
+  }
+  if (changed) resetForLocation(loc);
+  state.pendingSelect = null;
+  updateChrome();
+  updateSidebarActive();
+  await refresh({ keepSelection: false, pendingSelect: select });
+}
+
+async function applyHistoryLocation(loc) {
+  const normalized = normalizeLocator(loc);
+  if (!normalized) return;
+  exitSearch({ silent: true });
+  resetForLocation(normalized);
+  updateChrome();
+  updateSidebarActive();
+  await refresh({ keepSelection: false });
+}
+
+async function goBack() {
+  if (state.historyIndex <= 0) return;
+  state.historyIndex -= 1;
+  await applyHistoryLocation(state.history[state.historyIndex]);
+}
+async function goForward() {
+  if (state.historyIndex >= state.history.length - 1) return;
+  state.historyIndex += 1;
+  await applyHistoryLocation(state.history[state.historyIndex]);
+}
+async function goUp() {
+  if (state.location.kind === 'trash') return;
+  if (state.location.kind === 'tag') { await navigate(state.info ? state.info.home : null); return; }
+  if (state.search.active) { exitSearch(); return; }
+  const parent = state.listing && state.listing.parent != null ? state.listing.parent : (state.cwd ? parentDirOf(state.cwd) : null);
+  if (!parent) return;
+  await navigate(parent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Selection                                                           */
+/* ------------------------------------------------------------------ */
+
+function scrollPathIntoView(path) {
+  const el = [...els.content.querySelectorAll('[data-path]')].find((n) => n.dataset.path === path);
+  if (el) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function updateColumnPreview() {
+  const viewCol = els.content.querySelector('.view-column');
+  if (!viewCol) return;
+  const sel = [...state.selection].map(findItem).filter(Boolean);
+  const old = viewCol.querySelector('.col-preview');
+  if (sel.length === 1 && !sel[0].isDirectory) {
+    if (old && old.dataset.previewPath === sel[0].path) return;
+    if (old) old.remove();
+    const div = document.createElement('div');
+    div.className = 'col-preview';
+    div.dataset.previewPath = sel[0].path;
+    div.innerHTML = previewInnerHTML(sel[0]);
+    viewCol.appendChild(div);
+    kickPreviewLoads(div);
+    viewCol.scrollLeft = viewCol.scrollWidth;
+  } else if (old) {
+    old.remove();
+  }
+}
+
+function syncSelection({ scroll = false } = {}) {
+  const view = effectiveView();
+  if (view === 'gallery') {
+    updateGalleryStage();
+  } else {
+    $$('[data-path]', els.content).forEach((el) => {
+      if (el.classList.contains('strip-item')) return;
+      const p = el.dataset.path;
+      if (!p) return;
+      const selected = state.selection.has(p) && !(view === 'column' && el.classList.contains('ancestor'));
+      el.classList.toggle('selected', selected);
+    });
+    if (view === 'column') updateColumnPreview();
+  }
+  updateStatus();
+  if (scroll) scrollPathIntoView(state.lastSelected || [...state.selection][state.selection.size - 1]);
+}
+
+function selectOnly(path, { scroll = false } = {}) {
+  if (!findItem(path)) return;
+  state.selection = new Set([path]);
+  state.lastSelected = path;
+  syncSelection({ scroll });
+}
+function toggleSelect(path) {
+  if (!findItem(path)) return;
+  if (state.selection.has(path)) state.selection.delete(path);
+  else state.selection.add(path);
+  state.lastSelected = path;
+  syncSelection();
+}
+function selectRange(path) {
+  const order = visibleOrderedPaths();
+  const targetIdx = order.indexOf(path);
+  if (targetIdx < 0) return;
+  let anchor = state.lastSelected && order.includes(state.lastSelected) ? state.lastSelected : null;
+  if (!anchor) anchor = state.selection.size ? [...state.selection][state.selection.size - 1] : null;
+  if (!anchor || !order.includes(anchor)) { selectOnly(path); return; }
+  const a = order.indexOf(anchor);
+  const [lo, hi] = a <= targetIdx ? [a, targetIdx] : [targetIdx, a];
+  const next = new Set();
+  for (let i = lo; i <= hi; i += 1) next.add(order[i]);
+  state.selection = next;
+  syncSelection();
+}
+function selectAll() {
+  const order = visibleOrderedPaths();
+  if (!order.length) return;
+  state.selection = new Set(order);
+  if (!state.lastSelected || !state.selection.has(state.lastSelected)) state.lastSelected = order[0];
+  syncSelection();
+}
+function clearSelection() {
+  if (!state.selection.size) return;
+  state.selection = new Set();
+  state.lastSelected = null;
+  syncSelection();
+}
+
+/* ------------------------------------------------------------------ */
+/* Search                                                              */
+/* ------------------------------------------------------------------ */
+
+function searchBaseDir() {
+  if (state.location.kind === 'folder' && state.cwd) return state.cwd;
+  return state.info ? state.info.home : null;
+}
+
+function exitSearch({ silent = false } = {}) {
+  clearTimeout(searchTimer);
+  const had = state.search.active || els.searchInput.value;
+  state.search.active = false;
+  state.search.query = '';
+  state.search.items = [];
+  state.search.truncated = false;
+  state.search.loading = false;
+  state.search.seq += 1;
+  els.searchInput.value = '';
+  els.searchClear.hidden = true;
+  if (!had || silent) return;
+  state.selection = new Set();
+  state.lastSelected = null;
+  state.error = null;
+  state.items = processItems(state.rawItems);
+  render();
+}
+
+function showSearchPending() {
+  state.selection = new Set();
+  state.lastSelected = null;
+  state.expanded = new Set();
+  state.items = [];
+  state.listRows = [];
+  state.columnData = null;
+  state.error = null;
+  updateToolbar();
+  updatePathbar();
+  updateStatus();
+  renderContent();
+  els.content.classList.add('is-loading');
+}
+
+function onSearchInput() {
+  const q = els.searchInput.value.trim();
+  els.searchClear.hidden = !els.searchInput.value;
+  clearTimeout(searchTimer);
+  if (!q) { exitSearch(); return; }
+  state.search.active = true;
+  state.search.query = q;
+  state.search.base = searchBaseDir();
+  state.search.loading = true;
+  state.search.seq += 1;
+  state.loading = false;
+  showSearchPending();
+  searchTimer = setTimeout(() => { runSearch(q); }, 230);
+}
+
+async function runSearch(query, { immediate = false } = {}) {
+  query = (query || '').trim();
+  if (!query) { exitSearch(); return; }
+  clearTimeout(searchTimer);
+  if (!state.search.active || state.search.query !== query) {
+    state.search.active = true;
+    state.search.query = query;
+    state.search.base = searchBaseDir();
+  }
+  const seq = ++state.search.seq;
+  state.search.loading = true;
+  state.loading = false;
+  state.search.base = state.search.base || searchBaseDir();
+  showSearchPending();
+  try {
+    const base = state.search.base || searchBaseDir();
+    const res = await api(`/api/search?path=${encodeURIComponent(base)}&q=${encodeURIComponent(query)}&hidden=1`);
+    if (seq !== state.search.seq || !state.search.active) return;
+    state.search.items = res.items || [];
+    state.search.truncated = !!res.truncated;
+    state.search.base = res.base || base;
+    state.search.loading = false;
+    state.items = processItems(state.search.items, { foldersTop: false, filterHidden: false });
+    els.content.classList.remove('is-loading');
+    render();
+  } catch (err) {
+    if (seq !== state.search.seq || !state.search.active) return;
+    state.search.loading = false;
+    state.error = err;
+    state.errorTitle = 'Search';
+    state.items = [];
+    els.content.classList.remove('is-loading');
+    render();
+  }
+}
+
+function focusSearch() {
+  els.searchInput.focus();
+  els.searchInput.select();
+}
+
+/* ------------------------------------------------------------------ */
+/* Chrome: toolbar title, view switch, path bar, status                */
+/* ------------------------------------------------------------------ */
+
+function locationTitle() {
+  if (state.search.active) return `Searching “${state.search.query}”`;
+  const loc = state.location;
+  if (loc.kind === 'trash') return 'Trash';
+  if (loc.kind === 'tag') return TAG_LABELS[loc.tag] || 'Tag';
+  if (state.listing && samePath(state.listing.path, state.cwd)) return state.listing.name || 'Finder';
+  if (state.cwd) {
+    const parts = pathParts(state.cwd);
+    return (parts[parts.length - 1] && parts[parts.length - 1].name) || 'Finder';
+  }
+  return 'Finder';
+}
+
+function updateViewSwitch() {
+  $$('.vs-btn', els.viewSwitch).forEach((b) => {
+    const on = b.dataset.view === state.view;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+}
+
+function updateToolbar() {
+  const title = locationTitle();
+  els.tbTitleText.textContent = title;
+  document.title = state.windowState === 'closed' ? 'Finder' : `${title} — Finder`;
+  els.btnBack.disabled = state.historyIndex <= 0;
+  els.btnForward.disabled = state.historyIndex >= state.history.length - 1;
+  updateViewSwitch();
+  els.searchClear.hidden = !els.searchInput.value;
+  const loc = state.location;
+  let canUp = false;
+  if (loc.kind === 'folder') canUp = !!(state.listing && state.listing.parent != null ? true : (state.listing ? false : parentDirOf(state.cwd || state.cwd || '')));
+  else if (loc.kind === 'tag') canUp = true;
+  els.tbTitle.disabled = !canUp;
+  els.tbTitle.title = loc.kind === 'trash' ? 'Trash' : (canUp ? 'Go to enclosing folder' : locationTitle());
+}
+
+function pathSegIcon(part, index) {
+  const sp = specialForPath(part.path);
+  if (sp && SPECIAL_GLYPH[sp]) return glyph(SPECIAL_GLYPH[sp], 14);
+  if (index === 0) return glyph('drive', 14);
+  return '';
+}
+function pathSegHTML(part, index) {
+  return `<button class="path-seg" type="button" data-nav-path="${esc(part.path)}" title="${esc(part.path)}">${pathSegIcon(part, index)}<span>${esc(part.name)}</span></button>`;
+}
+function pathSepHTML() {
+  return `<span class="path-sep">${glyph('chevron-right', 11)}</span>`;
+}
+
+function updatePathbar() {
+  els.bottomBar.classList.toggle('path-hidden', !state.showPathbar);
+  if (!state.showPathbar) { els.pathbar.innerHTML = ''; return; }
+  const loc = state.location;
+  if (state.search.active) {
+    const abs = state.search.base || state.cwd || '';
+    els.pathbar.innerHTML = abs ? pathParts(abs).map(pathSegHTML).join(pathSepHTML()) : '';
+    return;
+  }
+  if (loc.kind === 'trash') {
+    els.pathbar.innerHTML = `<span class="path-seg">${glyph('trash', 14)}<span>Trash</span></span>`;
+    return;
+  }
+  if (loc.kind === 'tag') {
+    els.pathbar.innerHTML = `<span class="path-seg"><span class="tag-dot sm tc-${loc.tag}"></span><span>${esc(TAG_LABELS[loc.tag] || '')}</span></span>`;
+    return;
+  }
+  const abs = state.cwd || loc.path;
+  els.pathbar.innerHTML = abs ? pathParts(abs).map(pathSegHTML).join(pathSepHTML()) : '';
+}
+
+function updateStatus() {
+  if (!els.statusText) return;
+  let html = '';
+  const total = state.items.length;
+  const selCount = selectedItems().length;
+  if (state.error) html = '';
+  else if (state.loading && !total) html = 'Loading…';
+  else if (state.search.active) {
+    if (state.search.loading) html = 'Searching…';
+    else {
+      html = esc(`${total} ${total === 1 ? 'result' : 'results'}${state.search.truncated ? '+' : ''}`);
+      if (selCount) html = `${selCount} of ${total} selected`;
+    }
+  } else if (selCount > 0) {
+    html = `${selCount} of ${total} selected`;
+  } else {
+    const label = plural(total, 'item');
+    const loc = state.location;
+    if (loc.kind === 'folder' && state.listing && state.listing.free != null) {
+      html = `${label}<span class="st-sep">,</span>${esc(formatBytes(state.listing.free))} available`;
+    } else {
+      html = label;
+    }
+  }
+  els.statusText.innerHTML = html;
+}
+
+function updateChrome() {
+  updateToolbar();
+  updatePathbar();
+  updateStatus();
+}
+
+function render() {
+  updateToolbar();
+  updatePathbar();
+  renderContent();
+  updateStatus();
+  updateSidebarActive();
+  updateDockState();
+  syncSettingsUI();
+}
+
+/* ------------------------------------------------------------------ */
+/* Window chrome, sidebar layout toggles                              */
+/* ------------------------------------------------------------------ */
+
+function applySidebarState() {
+  els.win.classList.toggle('sidebar-hidden', !state.showSidebar);
+  els.win.style.setProperty('--sidebar-w', `${state.sidebarWidth}px`);
+}
+function toggleSidebar() {
+  state.showSidebar = !state.showSidebar;
+  savePrefs();
+  applySidebarState();
+  syncSettingsUI();
+}
+function togglePathbar() {
+  state.showPathbar = !state.showPathbar;
+  savePrefs();
+  updatePathbar();
+  syncSettingsUI();
+}
+function toggleZoom() {
+  state.zoomed = !state.zoomed;
+  els.win.classList.toggle('is-zoomed', state.zoomed);
+}
+function setWindowState(s) {
+  state.windowState = s;
+  els.win.classList.toggle('is-minimized', s !== 'normal');
+  updateDockState();
+  updateToolbar();
+}
+function restoreWindow() {
+  if (state.windowState === 'normal') { bounceDock('finder'); return; }
+  setWindowState('normal');
+  refresh({ silent: true });
+}
+function toggleMinimize() {
+  if (state.windowState === 'normal') setWindowState('minimized');
+  else if (state.windowState === 'minimized') restoreWindow();
+}
+
+/* ------------------------------------------------------------------ */
+/* Dialogs                                                             */
+/* ------------------------------------------------------------------ */
+
+function truncate(s, n) {
+  s = String(s ?? '');
+  return s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s;
+}
+
+function dialogCardHTML({ iconHTML = '', title, message = '', input = null, confirmLabel = 'OK', cancelLabel = null, danger = false }) {
+  return `<div class="mac-dialog" role="alertdialog" aria-modal="true">
+    <div class="mac-dialog-body">
+      ${iconHTML ? `<div class="mac-dialog-icon">${iconHTML}</div>` : ''}
+      <h2>${esc(title)}</h2>
+      ${message ? `<p>${esc(message)}</p>` : ''}
+      ${input ? `<div class="field-wrap"><input class="dialog-input" type="text" spellcheck="false" autocomplete="off" value="${esc(input.value || '')}"></div><div class="dialog-error"></div>` : ''}
+    </div>
+    <div class="mac-dialog-actions">
+      ${cancelLabel ? `<button class="mac-btn" type="button" data-dialog="cancel">${esc(cancelLabel)}</button>` : ''}
+      <button class="mac-btn ${danger ? 'danger' : 'primary'}" type="button" data-dialog="confirm">${esc(confirmLabel)}</button>
+    </div>
+  </div>`;
+}
+
+function runDialog(opts) {
+  const {
+    iconHTML = '', title = '', message = '', input = null, confirmLabel = 'OK', cancelLabel = null,
+    danger = false, validate = null, selectBase = false,
+  } = opts;
+  return new Promise((resolve) => {
+    const layer = createOverlayLayer(dialogCardHTML({ iconHTML, title, message, input, confirmLabel, cancelLabel, danger }));
+    const el = layer.firstElementChild;
+    const inputEl = el.querySelector('.dialog-input');
+    const errEl = el.querySelector('.dialog-error');
+    const confirmBtn = el.querySelector('[data-dialog="confirm"]');
+    const cancelBtn = el.querySelector('[data-dialog="cancel"]');
+    const cancelValue = input ? null : (cancelLabel ? false : true);
+    let entry = null;
+    let done = false;
+    let busy = false;
+    let result = cancelValue;
+
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      result = value;
+      closeModal(entry, { immediate: true });
+    };
+    const submit = async () => {
+      if (done || busy) return;
+      if (!input) { finish(true); return; }
+      const raw = inputEl.value;
+      const value = raw.trim();
+      if (validate) {
+        busy = true;
+        let msg = null;
+        try { msg = await validate(value, raw); } catch (err) { msg = err.message || 'Invalid value.'; }
+        busy = false;
+        if (done) return;
+        if (msg) {
+          if (errEl) errEl.textContent = msg;
+          inputEl.focus();
+          return;
+        }
+      }
+      finish(value);
+    };
+
+    confirmBtn.addEventListener('click', submit);
+    if (cancelBtn) cancelBtn.addEventListener('click', () => { if (!busy) finish(cancelValue); });
+
+    entry = registerModal({
+      layer, el,
+      onKey: (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); if (!busy) finish(cancelValue); }
+        else if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      },
+      onClose: () => resolve(result),
+    });
+
+    if (inputEl) {
+      inputEl.focus();
+      const v = inputEl.value;
+      let selEnd = v.length;
+      if (selectBase && v) {
+        const dot = v.lastIndexOf('.');
+        if (dot > 0) selEnd = dot;
+      }
+      try { inputEl.setSelectionRange(0, selEnd); } catch { /* ignore */ }
+      inputEl.addEventListener('input', () => { if (errEl) errEl.textContent = ''; });
+    }
+  });
+}
+
+function openAlert(title, message = '') {
+  return runDialog({ iconHTML: glyph('alert', 46), title, message, confirmLabel: 'OK' });
+}
+
+function openPrompt({ iconHTML = '', title, message = '', value = '', confirmLabel = 'OK', cancelLabel = 'Cancel', validate = null, selectBase = false }) {
+  return runDialog({ iconHTML, title, message, input: { value }, confirmLabel, cancelLabel, validate, selectBase });
+}
+
+function openConfirm({ title, message = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false, iconHTML = '' }) {
+  return runDialog({ iconHTML, title, message, confirmLabel, cancelLabel, danger });
+}
+
+function validateItemName(name, raw) {
+  const win = state.info && state.info.platform === 'win32';
+  if (!name) return 'The name can’t be empty.';
+  if (name === '.' || name === '..') return `The name “${name}” can’t be used. Please choose a different name.`;
+  if ((win ? /[\\/:*?"<>|]/ : /\//).test(raw)) {
+    return win
+      ? 'Names can’t contain any of these characters: \\ / : * ? “ < > |'
+      : 'Names can’t contain a slash “/”.';
+  }
+  if (/[\u0000-\u001f]/.test(raw)) return 'Names can’t contain control characters.';
+  if (raw.length > 255) return 'The name is too long.';
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Opening items                                                       */
+/* ------------------------------------------------------------------ */
+
+async function openWithDefault(item) {
+  if (!item) return;
+  try {
+    await api('/api/open', { method: 'POST', body: { path: item.path } });
+    showToast(`Opening “${truncate(item.name, 40)}”…`, { duration: 2400 });
+  } catch (err) {
+    openAlert('The item couldn’t be opened.', err.message);
+  }
+}
+
+async function revealItem(item) {
+  if (!item) return;
+  try {
+    await api('/api/reveal', { method: 'POST', body: { path: item.path } });
+  } catch (err) {
+    openAlert('The item couldn’t be revealed.', err.message);
+  }
+}
+
+function isPreviewable(item) {
+  return !!(item && !item.isDirectory && (item.isImage || item.isText || item.isPdf || item.isAudio || item.isVideo));
+}
+
+async function openItem(item) {
+  if (!item) return;
+  if (item.isDirectory) {
+    if (state.location.kind === 'trash') { openQuickLook(item); return; }
+    await navigate({ kind: 'folder', path: item.path });
+    return;
+  }
+  if (isPreviewable(item)) { openQuickLook(item); return; }
+  await openWithDefault(item);
+}
+
+/* ------------------------------------------------------------------ */
+/* New folder & rename                                                 */
+/* ------------------------------------------------------------------ */
+
+let inlineRenameState = null;
+
+async function newFolder() {
+  if (state.location.kind !== 'folder' || !state.cwd || state.search.active) {
+    showToast('New folders can’t be created here.', { duration: 2600 });
+    return;
+  }
+  try {
+    const res = await api('/api/mkdir', { method: 'POST', body: { parent: state.cwd } });
+    state.pendingSelect = [res.path];
+    state.lastSelected = res.path;
+    await refresh({ keepSelection: false });
+    const created = findItem(res.path) || { name: res.name, path: res.path, isDirectory: true, ext: '' };
+    if (effectiveView() === 'icon' || effectiveView() === 'list') startInlineRename(res.path, { isNew: true, fallbackItem: created });
+    else renameWithDialog(created);
+  } catch (err) {
+    openAlert('The folder couldn’t be created.', err.message);
+  }
+}
+
+async function renameWithDialog(item) {
+  if (!item) return;
+  const oldName = item.name;
+  const value = await openPrompt({
+    iconHTML: fileIcon(item, { size: 64 }),
+    title: `Rename “${truncate(oldName, 26)}”`,
+    message: 'Enter a new name for this item:',
+    value: oldName,
+    confirmLabel: 'Rename',
+    selectBase: !item.isDirectory && !!item.ext,
+    validate: (name, raw) => validateItemName(name, raw),
+  });
+  if (value == null || value === oldName) return;
+  try {
+    const res = await api('/api/rename', { method: 'POST', body: { path: item.path, newName: value } });
+    setTagMap(res.tags);
+    state.pendingSelect = [res.path];
+    state.lastSelected = res.path;
+    await refresh({ keepSelection: false });
+  } catch (err) {
+    await openAlert(`The name “${truncate(value, 30)}” couldn’t be used.`, err.message);
+  }
+}
+
+function startInlineRename(path, { isNew = false, fallbackItem = null } = {}) {
+  if (inlineRenameState) return;
+  const item = findItem(path) || fallbackItem;
+  if (!item) return;
+  const view = effectiveView();
+  if ((view !== 'icon' && view !== 'list') || state.location.kind === 'trash' || state.error) {
+    renameWithDialog(item);
+    return;
+  }
+  const el = [...els.content.querySelectorAll(view === 'icon' ? '.icon-item' : '.list-row')].find((n) => n.dataset.path === path);
+  const textEl = el ? el.querySelector(view === 'icon' ? '.icon-label' : '.cell-name-text') : null;
+  if (!el || !textEl) { renameWithDialog(item); return; }
+  const oldName = item.name;
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'rename-input';
+  input.value = oldName;
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  textEl.innerHTML = '';
+  textEl.appendChild(input);
+
+  let ext = '';
+  if (!item.isDirectory && item.ext) ext = `.${item.ext}`;
+  if (ext && oldName.toLowerCase().endsWith(ext.toLowerCase())) {
+    input.setSelectionRange(0, oldName.length - ext.length);
+  } else {
+    input.setSelectionRange(0, oldName.length);
+  }
+
+  let done = false;
+  inlineRenameState = { path, input };
+  input.focus();
+  input.setSelectionRange(0, Math.max(0, input.selectionEnd));
+
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    inlineRenameState = null;
+    if (!commit || !value || value === oldName) { renderContent({ preserveScroll: true }); return; }
+    input.disabled = true;
+    try {
+      const res = await api('/api/rename', { method: 'POST', body: { path, newName: value } });
+      setTagMap(res.tags);
+      state.pendingSelect = [res.path];
+      state.lastSelected = res.path;
+      await refresh({ keepSelection: false });
+    } catch (err) {
+      renderContent({ preserveScroll: true });
+      await openAlert(`The name “${truncate(value, 30)}” couldn’t be used.`, err.message);
+    }
+  };
+
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+  });
+  input.addEventListener('blur', () => { if (!done) finish(true); });
+  input.addEventListener('click', (e) => e.stopPropagation());
+  input.addEventListener('dblclick', (e) => e.stopPropagation());
+  input.addEventListener('mousedown', (e) => e.stopPropagation());
+}
+
+function renameSelected() {
+  if (inlineRenameState) return;
+  const sel = selectedItems();
+  if (sel.length !== 1) return;
+  const item = sel[0];
+  if (state.location.kind === 'trash') { showToast('Items in the Trash can’t be renamed.', { duration: 2600 }); return; }
+  if ((effectiveView() === 'icon' || effectiveView() === 'list') && state.items.includes(item)) startInlineRename(item.path);
+  else renameWithDialog(item);
+}
+
+/* ------------------------------------------------------------------ */
+/* Duplicate                                                           */
+/* ------------------------------------------------------------------ */
+
+async function duplicateSelection() {
+  if (state.location.kind === 'trash') return;
+  const sel = selectedItems();
+  if (!sel.length) return;
+  try {
+    const res = await api('/api/duplicate', { method: 'POST', body: { paths: sel.map((i) => i.path) } });
+    setTagMap(res.tags);
+    state.pendingSelect = res.results.map((r) => r.to);
+    state.lastSelected = state.pendingSelect[state.pendingSelect.length - 1] || null;
+    await refresh({ keepSelection: false });
+    const n = res.results.length;
+    showToast(n === 1 ? `Duplicated “${truncate(sel[0].name, 34)}”` : `Duplicated ${plural(n, 'item')}`, { duration: 3000 });
+  } catch (err) {
+    openAlert('The items couldn’t be duplicated.', err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Trash operations                                                    */
+/* ------------------------------------------------------------------ */
+
+async function refreshTrashCount() {
+  try {
+    const res = await api('/api/trash');
+    if (state.info) state.info.trashCount = res.items.length;
+    updateDockState();
+  } catch { /* ignore */ }
+}
+
+async function undoRestore(ids) {
+  try {
+    const r = await api('/api/restore', { method: 'POST', body: { ids } });
+    setTagMap(r.tags);
+    if (r.restored && r.restored.length) {
+      state.pendingSelect = r.restored.map((x) => x.to);
+      state.lastSelected = state.pendingSelect[0];
+    }
+    await refresh({ keepSelection: false });
+    await refreshTrashCount();
+  } catch (err) {
+    openAlert('The items couldn’t be put back.', err.message);
+  }
+}
+
+async function trashItems(paths) {
+  const unique = [...new Set(paths || [])];
+  if (!unique.length) return;
+  try {
+    const res = await api('/api/trash', { method: 'POST', body: { paths: unique } });
+    setTagMap(res.tags);
+    const entries = res.entries || [];
+    const ids = entries.map((e) => e.id);
+    const gone = new Set(entries.map((e) => normKey(e.originalPath)));
+    for (const p of unique) {
+      state.selection.delete(p);
+      state.cutPaths.delete(normKey(p));
+    }
+    if (state.clipboard) {
+      state.clipboard.paths = state.clipboard.paths.filter((p) => !gone.has(normKey(p)));
+      if (!state.clipboard.paths.length) state.clipboard = null;
+    }
+    if (state.info) state.info.trashCount = (state.info.trashCount || 0) + entries.length;
+    if (state.lastSelected && gone.has(normKey(state.lastSelected))) state.lastSelected = null;
+    await refresh({ keepSelection: true });
+    await refreshTrashCount();
+    if (!entries.length) return;
+    const label = entries.length === 1 ? `“${truncate(entries[0].name, 34)}”` : plural(entries.length, 'item');
+    showToast(`Moved ${label} to Trash`, {
+      actionLabel: 'Undo',
+      onAction: () => undoRestore(ids),
+    });
+  } catch (err) {
+    openAlert('The items couldn’t be moved to the Trash.', err.message);
+  }
+}
+
+function trashSelection() {
+  if (state.location.kind === 'trash') return;
+  const sel = selectionInOrder();
+  if (!sel.length) return;
+  trashItems(sel.map((i) => i.path));
+}
+
+async function restoreItems(ids) {
+  ids = (ids || []).filter(Boolean);
+  if (!ids.length) return;
+  try {
+    const res = await api('/api/restore', { method: 'POST', body: { ids } });
+    setTagMap(res.tags);
+    await refresh({ keepSelection: true });
+    await refreshTrashCount();
+    const n = res.restored.length;
+    if (n) {
+      const first = res.restored[0];
+      showToast(n === 1 ? `Put back “${truncate(first.name, 34)}”` : `Put back ${plural(n, 'item')}`, {
+        actionLabel: 'Show in Folder',
+        onAction: async () => {
+          const target = res.restored.find((r) => r.to) || first;
+          await navigate(parentDirOf(target.to), { select: [target.to] });
+        },
+      });
+    }
+  } catch (err) {
+    openAlert('The items couldn’t be put back.', err.message);
+  }
+}
+
+function restoreSelection() {
+  const sel = selectedItems();
+  if (!sel.length) return;
+  restoreItems(sel.map((i) => i.trashId).filter(Boolean));
+}
+
+async function deleteTrashItems(ids) {
+  ids = (ids || []).filter(Boolean);
+  if (!ids.length) return;
+  try {
+    await api('/api/trash/delete', { method: 'POST', body: { ids } });
+    await refresh({ keepSelection: true });
+    await refreshTrashCount();
+  } catch (err) {
+    openAlert('The items couldn’t be deleted.', err.message);
+  }
+}
+
+async function deleteSelectionPermanently() {
+  const sel = selectionInOrder();
+  if (!sel.length) return;
+  const ok = await openConfirm({
+    iconHTML: appIcon('trash-full', 62),
+    title: sel.length === 1 ? `Delete “${truncate(sel[0].name, 30)}” immediately?` : `Delete ${plural(sel.length, 'item')} immediately?`,
+    message: sel.length === 1 ? 'This item will be deleted immediately. You can’t undo this action.' : 'These items will be deleted immediately. You can’t undo this action.',
+    confirmLabel: 'Delete',
+    danger: true,
+  });
+  if (!ok) return;
+  await deleteTrashItems(sel.map((i) => i.trashId).filter(Boolean));
+}
+
+async function emptyTrash() {
+  await refreshTrashCount();
+  const count = (state.info && state.info.trashCount) || 0;
+  if (!count) { showToast('The Trash is already empty.', { duration: 2200 }); return; }
+  const ok = await openConfirm({
+    iconHTML: appIcon('trash-full', 62),
+    title: 'Empty the Trash?',
+    message: `${count === 1 ? '1 item' : `${count} items`} will be deleted immediately. You can’t undo this action.`,
+    confirmLabel: 'Empty Trash',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api('/api/trash/empty', { method: 'POST', body: {} });
+    if (state.info) state.info.trashCount = 0;
+    state.cutPaths.clear();
+    if (state.location.kind === 'trash') await refresh({ keepSelection: false });
+    updateDockState();
+  } catch (err) {
+    openAlert('The Trash couldn’t be emptied.', err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Clipboard: copy, cut, paste, move                                   */
+/* ------------------------------------------------------------------ */
+
+function copySelection(cut = false) {
+  if (state.location.kind === 'trash') return;
+  const sel = selectionInOrder();
+  if (!sel.length) return;
+  state.clipboard = { mode: cut ? 'cut' : 'copy', paths: sel.map((i) => i.path) };
+  state.cutPaths = cut ? new Set(state.clipboard.paths.map(normKey)) : new Set();
+  renderContent({ preserveScroll: true });
+  updateStatus();
+}
+
+function canPaste() {
+  return !!(state.clipboard && state.clipboard.paths.length && state.location.kind === 'folder' && state.cwd && !state.search.active);
+}
+
+function baseName(p) {
+  const parts = pathParts(p);
+  return parts.length ? parts[parts.length - 1].name : String(p);
+}
+
+async function undoTrashCopies(paths) {
+  try {
+    const t = await api('/api/trash', { method: 'POST', body: { paths } });
+    setTagMap(t.tags);
+    await refresh({ keepSelection: true });
+    await refreshTrashCount();
+  } catch (err) {
+    openAlert('The operation couldn’t be undone.', err.message);
+  }
+}
+
+async function undoMoveBack(done) {
+  try {
+    const r = await api('/api/move-back', { method: 'POST', body: { pairs: done.map((x) => ({ from: x.to, to: x.from })) } });
+    setTagMap(r.tags);
+    if (r.results && r.results.length) {
+      state.pendingSelect = r.results.map((x) => x.to);
+      state.lastSelected = state.pendingSelect[0];
+    }
+    await refresh({ keepSelection: false });
+  } catch (err) {
+    openAlert('The operation couldn’t be undone.', err.message);
+  }
+}
+
+async function pasteInto(destDir) {
+  if (!state.clipboard || !state.clipboard.paths.length || !destDir) return;
+  const { mode, paths } = state.clipboard;
+  try {
+    const res = await api('/api/paste', { method: 'POST', body: { sources: paths, destDir, mode } });
+    setTagMap(res.tags);
+    const done = (res.results || []).filter((r) => !r.skipped);
+    if (mode === 'cut') state.clipboard = null;
+    state.cutPaths = new Set();
+    if (done.length) {
+      state.pendingSelect = done.map((r) => r.to);
+      state.lastSelected = state.pendingSelect[state.pendingSelect.length - 1];
+    }
+    await refresh({ keepSelection: false });
+    if (!done.length) return;
+    if (mode === 'copy') {
+      showToast(`Copied ${done.length === 1 ? `“${truncate(baseName(done[0].to), 34)}”` : plural(done.length, 'item')}`, {
+        actionLabel: 'Undo',
+        onAction: () => undoTrashCopies(done.map((r) => r.to)),
+      });
+    } else {
+      showToast(`Moved ${done.length === 1 ? `“${truncate(baseName(done[0].to), 34)}”` : plural(done.length, 'item')}`, {
+        actionLabel: 'Undo',
+        onAction: () => undoMoveBack(done),
+      });
+    }
+  } catch (err) {
+    openAlert('The items couldn’t be pasted.', err.message);
+  }
+}
+
+function pasteInCwd() {
+  if (!canPaste()) return;
+  pasteInto(state.cwd);
+}
+
+async function movePathsTo(paths, destDir) {
+  const sources = [...new Set(paths || [])].filter((p) => !samePath(parentDirOf(p), destDir));
+  if (!sources.length) return;
+  for (const p of sources) {
+    const it = findItem(p);
+    const isDir = it ? it.isDirectory : false;
+    if (isDir && isSameOrInside(destDir, p)) {
+      showToast(`You can’t move “${truncate(baseName(p), 30)}” into itself.`, { duration: 3000 });
+      return;
+    }
+  }
+  try {
+    const res = await api('/api/paste', { method: 'POST', body: { sources, destDir, mode: 'cut' } });
+    setTagMap(res.tags);
+    const done = (res.results || []).filter((r) => !r.skipped);
+    if (!done.length) return;
+    state.selection = new Set();
+    state.lastSelected = null;
+    state.pendingSelect = null;
+    await refresh({ keepSelection: false });
+    const n = done.length;
+    showToast(`Moved ${n === 1 ? `“${truncate(baseName(done[0].to), 30)}”` : plural(n, 'item')} to “${truncate(baseName(destDir) || destDir, 26)}”`, {
+      actionLabel: 'Undo',
+      onAction: () => undoMoveBack(done),
+    });
+  } catch (err) {
+    openAlert('The items couldn’t be moved.', err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tags & clipboard text                                               */
+/* ------------------------------------------------------------------ */
+
+async function toggleTagForPaths(paths, tag, add) {
+  if (!paths.length || state.location.kind === 'trash') return;
+  try {
+    const res = await api('/api/tags', { method: 'POST', body: { paths, tag, add } });
+    setTagMap(res.tags);
+    if (state.location.kind === 'tag') {
+      // In a tag view, removing the tag must also drop the item from the listing.
+      await refresh({ keepSelection: false });
+    } else {
+      renderContent({ preserveScroll: true });
+      updateStatus();
+    }
+  } catch (err) {
+    openAlert('The tag couldn’t be applied.', err.message);
+  }
+}
+
+function openTagPicker(anchor) {
+  const sel = selectedItems().filter(() => state.location.kind !== 'trash');
+  if (!sel.length) {
+    showToast('Select one or more items to tag.', { duration: 2400 });
+    return;
+  }
+  const paths = sel.map((i) => i.path);
+  const active = TAG_COLORS.filter((t) => paths.every((p) => getTags(p).includes(t)));
+  const rect = anchor.getBoundingClientRect();
+  openCtxMenu([{ tags: { active, onToggle: (tag, add) => toggleTagForPaths(paths, tag, add) } }], rect.left, rect.bottom + 6);
+  if (activePopup) { activePopup.trigger = anchor; activePopup.id = 'tagpick'; }
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* fall through */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch { return false; }
+}
+
+async function copyPathOfSelection() {
+  let paths = selectionInOrder().map((i) => i.path);
+  if (!paths.length) {
+    if (state.location.kind === 'folder' && state.cwd) paths = [state.cwd];
+    else if (state.location.kind === 'trash') paths = ['Trash'];
+    else if (state.location.kind === 'tag') paths = [TAG_LABELS[state.location.tag] || state.location.tag];
+  }
+  if (!paths.length) return;
+  const ok = await copyText(paths.join('\n'));
+  showToast(ok ? (paths.length === 1 ? 'Copied path to clipboard' : `Copied ${paths.length} paths to clipboard`) : 'Couldn’t copy to the clipboard', { duration: 2200 });
+}
+
+/* ------------------------------------------------------------------ */
+/* Get Info                                                            */
+/* ------------------------------------------------------------------ */
+
+let currentInfoModal = null;
+
+function infoTagTagsHTML(path) {
+  const tags = getTags(path);
+  if (!tags.length) return '<span class="info-none">None</span>';
+  return tags.map((t) => `<span class="info-mini-tag" data-tag="${t}"><i></i>${esc(TAG_LABELS[t])}</span>`).join('');
+}
+
+async function openInfo(pathOrItem) {
+  const item = typeof pathOrItem === 'string' ? findItem(pathOrItem) : pathOrItem;
+  if (!item) return;
+  if (currentInfoModal) closeModal(currentInfoModal, { immediate: true });
+  const layer = createOverlayLayer(`<div class="info-window" role="dialog" aria-label="${esc(item.name)} Info" style="pointer-events:auto">
+    <div class="panel-head">
+      <button class="panel-close" type="button" data-info-close aria-label="Close"><span>×</span></button>
+      <span class="panel-title">${esc(truncate(item.name, 24))} Info</span>
+    </div>
+    <div class="info-body">
+      <div class="info-head">
+        ${fileIcon(item, { size: 92, thumb: true })}
+        <h3>${esc(item.name)}</h3>
+      </div>
+      <div class="info-section">
+        <h4>General</h4>
+        <div class="info-row"><dt>Kind</dt><dd data-info="kind">${esc(item.kind || (item.isDirectory ? 'Folder' : 'Document'))}</dd></div>
+        <div class="info-row"><dt>Size</dt><dd data-info="size">${item.isDirectory ? '<span class="info-loading"></span>Calculating…' : esc(formatBytes(item.size))}</dd></div>
+        ${item.isImage ? '<div class="info-row"><dt>Dimensions</dt><dd data-info="dims"><span class="info-loading"></span>Reading…</dd></div>' : ''}
+        <div class="info-row"><dt>Where</dt><dd data-info="where">${esc(parentDirOf(item.path) || item.path)}</dd></div>
+        ${item.originalPath ? `<div class="info-row"><dt>Original</dt><dd>${esc(item.originalPath)}</dd></div>` : ''}
+      </div>
+      <div class="info-section">
+        <h4>Tags</h4>
+        <div class="info-row"><dt></dt><dd class="info-tags-row" data-info="tags">${infoTagTagsHTML(item.path)}</dd></div>
+      </div>
+      <div class="info-section">
+        <h4>Dates</h4>
+        <div class="info-row"><dt>Created</dt><dd>${esc(formatFullDate(item.btime))}</dd></div>
+        <div class="info-row"><dt>Modified</dt><dd>${esc(formatFullDate(item.mtime))}</dd></div>
+        ${item.deletedAt ? `<div class="info-row"><dt>Trashed</dt><dd>${esc(formatFullDate(item.deletedAt))}</dd></div>` : ''}
+      </div>
+    </div>
+  </div>`, { clearScrim: false });
+  // The overlay layer is a flex container; info window keeps its own width.
+  layer.style.pointerEvents = 'auto';
+  const el = layer.firstElementChild;
+  let entry = null;
+  entry = registerModal({
+    layer, el,
+    onKey: (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(entry); } },
+    onClose: () => { if (currentInfoModal === entry) currentInfoModal = null; },
+  });
+  currentInfoModal = entry;
+  el.querySelector('[data-info-close]').addEventListener('click', () => closeModal(entry));
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeModal(entry); });
+
+  if (item.isImage) {
+    const img = new Image();
+    img.onload = () => {
+      if (!el.isConnected) return;
+      const d = el.querySelector('[data-info="dims"]');
+      if (d) d.textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
+    };
+    img.onerror = () => {
+      const d = el.querySelector('[data-info="dims"]');
+      if (d) d.textContent = 'Unavailable';
+    };
+    img.src = rawUrl(item);
+  }
+
+  try {
+    const res = await api(`/api/item?path=${encodeURIComponent(item.path)}&size=1`);
+    if (!el.isConnected) return;
+    const fresh = res.item || item;
+    const stats = res.folderStats;
+    const kindEl = el.querySelector('[data-info="kind"]');
+    if (kindEl) kindEl.textContent = fresh.kind || (fresh.isDirectory ? 'Folder' : 'Document');
+    const sizeEl = el.querySelector('[data-info="size"]');
+    if (sizeEl) {
+      if (fresh.isDirectory) {
+        if (stats) {
+          const label = `${formatBytes(stats.size)} for ${plural(stats.files, 'file')} and ${plural(stats.folders, 'folder')}${stats.partial ? ' (partial)' : ''}`;
+          sizeEl.textContent = label;
+        } else {
+          sizeEl.textContent = '--';
+        }
+      } else {
+        sizeEl.textContent = formatBytes(fresh.size);
+      }
+    }
+    const tagsEl = el.querySelector('[data-info="tags"]');
+    if (tagsEl) tagsEl.innerHTML = infoTagTagsHTML(item.path);
+  } catch (err) {
+    if (!el.isConnected) return;
+    const sizeEl = el.querySelector('[data-info="size"]');
+    if (sizeEl) sizeEl.textContent = '--';
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Quick Look                                                          */
+/* ------------------------------------------------------------------ */
+
+function qlFallbackHTML(item, note) {
+  const meta = [item.kind || (item.isDirectory ? 'Folder' : 'Document'), item.isDirectory ? '' : formatBytes(item.size)].filter(Boolean).join(' — ');
+  return `<div class="ql-fallback">${fileIcon(item, { size: 156 })}` +
+    `<div class="ql-name">${esc(item.name)}</div>` +
+    `<div class="ql-kind">${esc(meta)}</div>` +
+    `${note ? `<div class="ql-meta">${esc(note)}</div>` : ''}` +
+    `<button class="ql-open-btn" type="button" data-ql="open2">Open with Default App</button></div>`;
+}
+
+function openQuickLook(item) {
+  if (!item) return;
+  if (state.quickLook) closeQuickLook({ immediate: true });
+  const order = visibleOrderedPaths();
+  let list = order.map(findItem).filter(Boolean);
+  if (!list.some((i) => i.path === item.path)) list = [item];
+  const layer = createOverlayLayer(`<div class="quicklook" role="dialog" aria-modal="true" aria-label="Quick Look">
+    <div class="quicklook-bar">
+      <button class="ql-close" type="button" aria-label="Close Quick Look" title="Close"><span>×</span></button>
+      <div class="ql-title"></div>
+      <div class="ql-actions">
+        <button class="ql-action" type="button" data-ql="open" title="Open with Default App">${glyph('open', 14)}<span class="ql-action-label">Open with Default App</span></button>
+      </div>
+    </div>
+    <div class="quicklook-body"></div>
+    <button class="ql-nav ql-prev" type="button" aria-label="Previous" title="Previous">${glyph('chevron-left', 19)}</button>
+    <button class="ql-nav ql-next" type="button" aria-label="Next" title="Next">${glyph('chevron-right', 19)}</button>
+  </div>`);
+  const el = layer.firstElementChild;
+  const ql = { layer, el, list, index: Math.max(0, list.findIndex((i) => i.path === item.path)), token: 0, item, modal: null };
+  state.quickLook = ql;
+  ql.modal = registerModal({
+    layer, el, kind: 'quicklook',
+    onKey: (e) => {
+      if (e.key === 'Escape' || e.code === 'Space') { e.preventDefault(); closeQuickLook(); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); quickLookStep(1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); quickLookStep(-1); }
+    },
+    onClose: () => { if (state.quickLook === ql) state.quickLook = null; },
+  });
+
+  el.querySelector('.ql-close').addEventListener('click', () => closeQuickLook());
+  el.querySelector('.ql-prev').addEventListener('click', () => quickLookStep(-1));
+  el.querySelector('.ql-next').addEventListener('click', () => quickLookStep(1));
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ql="open"], [data-ql="open2"]');
+    if (!btn) return;
+    const it = ql.list[ql.index];
+    if (!it) return;
+    if (it.isDirectory) { closeQuickLook(); navigate({ kind: 'folder', path: it.path }); return; }
+    closeQuickLook();
+    openWithDefault(it);
+  });
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeQuickLook(); });
+
+  const inView = findItem(item.path);
+  if (inView && (state.selection.size !== 1 || !state.selection.has(item.path) || state.lastSelected !== item.path)) {
+    state.selection = new Set([item.path]);
+    state.lastSelected = item.path;
+    syncSelection();
+  }
+  showQuickLookItem();
+}
+
+function showQuickLookItem() {
+  const ql = state.quickLook;
+  if (!ql) return;
+  const item = ql.list[ql.index];
+  if (!item) return;
+  ql.item = item;
+  const token = (ql.token += 1);
+  const el = ql.el;
+  el.querySelector('.ql-title').textContent = item.name;
+  const prev = el.querySelector('.ql-prev');
+  const next = el.querySelector('.ql-next');
+  const many = ql.list.length > 1;
+  const canPrev = ql.index > 0;
+  const canNext = ql.index < ql.list.length - 1;
+  prev.style.display = many ? '' : 'none';
+  next.style.display = many ? '' : 'none';
+  prev.style.opacity = canPrev ? '' : '0';
+  prev.style.pointerEvents = canPrev ? '' : 'none';
+  next.style.opacity = canNext ? '' : '0';
+  next.style.pointerEvents = canNext ? '' : 'none';
+
+  const body = el.querySelector('.quicklook-body');
+  body.className = 'quicklook-body';
+  body.innerHTML = '<div class="ql-loading"></div>';
+
+  const showFallback = (note) => {
+    if (ql.token !== token) return;
+    body.className = 'quicklook-body';
+    body.innerHTML = qlFallbackHTML(item, note);
+  };
+
+  if (item.isImage) {
+    body.classList.add('is-image');
+    const img = new Image();
+    img.className = 'ql-image';
+    img.alt = item.name;
+    img.draggable = false;
+    img.onload = () => {
+      if (ql.token !== token) return;
+      body.innerHTML = '';
+      body.appendChild(img);
+    };
+    img.onerror = () => showFallback('This image can’t be displayed.');
+    img.src = rawUrl(item);
+  } else if (item.isPdf) {
+    body.innerHTML = `<iframe class="ql-pdf" src="${esc(rawUrl(item))}#toolbar=1&navpanes=0&view=FitH" title="${esc(item.name)}"></iframe>`;
+  } else if (item.isVideo) {
+    body.classList.add('is-media');
+    const v = document.createElement('video');
+    v.controls = true;
+    v.preload = 'metadata';
+    v.src = rawUrl(item);
+    v.addEventListener('error', () => showFallback('This video can’t be played.'), { once: true });
+    body.innerHTML = '';
+    body.appendChild(v);
+  } else if (item.isAudio) {
+    body.innerHTML = `<div class="ql-audio-card">
+      <div class="ql-audio-art">${fileIcon(item, { size: 104 })}</div>
+      <div class="ql-name">${esc(item.name)}</div>
+      <div class="ql-kind">${esc(item.kind || 'Audio')} — ${esc(formatBytes(item.size))}</div>
+      <audio controls preload="metadata" src="${esc(rawUrl(item))}"></audio>
+    </div>`;
+    const au = body.querySelector('audio');
+    if (au) {
+      au.addEventListener('error', () => showFallback('This audio file can’t be played.'), { once: true });
+      au.addEventListener('loadedmetadata', () => {
+        if (ql.token !== token || !isFinite(au.duration)) return;
+        const k = body.querySelector('.ql-kind');
+        if (k) k.textContent = `${item.kind || 'Audio'} — ${formatBytes(item.size)} — ${Math.round(au.duration)} sec`;
+      }, { once: true });
+    }
+  } else if (item.isText) {
+    api(`/api/text?path=${encodeURIComponent(item.path)}&max=262144`).then((res) => {
+      if (ql.token !== token) return;
+      body.innerHTML = `<div class="ql-text"><pre></pre>${res.truncated ? '<div class="ql-note">Showing the first part of this document because it’s too large to display in full.</div>' : ''}</div>`;
+      const pre = body.querySelector('pre');
+      if (pre) pre.textContent = res.text || ' ';
+    }).catch((err) => showFallback(err.message));
+  } else if (item.isDirectory) {
+    if (state.location.kind === 'trash') {
+      showFallback('Put this item back to browse its contents.');
+      return;
+    }
+    api(`/api/list?path=${encodeURIComponent(item.path)}`).then((res) => {
+      if (ql.token !== token) return;
+      const kids = res.items.slice(0, 14);
+      body.innerHTML = `<div class="ql-folder-summary">
+        ${fileIcon(item, { size: 128 })}
+        <h3>${esc(item.name)}</h3>
+        <div class="ql-kind">Folder — ${plural(res.items.length, 'item')}</div>
+        ${res.items.length
+          ? `<div class="ql-folder-list">${kids.map((k) => `<span>${k.isDirectory ? glyph('folder', 13) : ''}${esc(k.name)}</span>`).join('')}${res.items.length > kids.length ? `<span class="muted">+ ${res.items.length - kids.length} more</span>` : ''}</div>`
+          : '<div class="ql-kind">This folder is empty</div>'}
+      </div>`;
+    }).catch((err) => showFallback(err.message));
+  } else {
+    showFallback(null);
+  }
+}
+
+function quickLookStep(dir) {
+  const ql = state.quickLook;
+  if (!ql) return;
+  const next = ql.index + dir;
+  if (next < 0 || next >= ql.list.length) return;
+  ql.index = next;
+  const item = ql.list[ql.index];
+  if (findItem(item.path)) {
+    state.selection = new Set([item.path]);
+    state.lastSelected = item.path;
+    syncSelection();
+  }
+  showQuickLookItem();
+}
+
+function closeQuickLook(opts) {
+  const ql = state.quickLook;
+  if (!ql) return;
+  closeModal(ql.modal, opts);
+}
+
+function quickLookSelection() {
+  if (state.quickLook) { closeQuickLook(); return; }
+  if (!state.items.length && !state.selection.size) return;
+  const sel = selectionInOrder();
+  const item = sel[0] || gallerySelectedItem() || state.items[0];
+  if (!item) return;
+  openQuickLook(item);
+}
+
+/* ------------------------------------------------------------------ */
+/* Floating menus & context menus                                      */
+/* ------------------------------------------------------------------ */
+
+function openFloatingMenu(items, x, y, id = 'float') {
+  closePopup();
+  const el = document.createElement('div');
+  el.className = 'menu-popup';
+  el.appendChild(buildMenuItems(items));
+  els.menuRoot.appendChild(el);
+  positionFloating(el, x, y);
+  activePopup = { el, trigger: null, id, type: 'float' };
+  return el;
+}
+
+function unavailable(label) {
+  showToast(`${label} isn’t available in this demo.`, { duration: 2400 });
+}
+
+function toggleKeepFoldersTop() {
+  state.keepFoldersTop = !state.keepFoldersTop;
+  savePrefs();
+  reSortAll();
+  pruneSelection();
+  render();
+  syncSettingsUI();
+}
+
+async function openInfoForPath(path) {
+  if (!path) return;
+  const known = findItem(path);
+  if (known) { openInfo(known); return; }
+  try {
+    const res = await api(`/api/item?path=${encodeURIComponent(path)}`);
+    openInfo(res.item);
+  } catch (err) {
+    openAlert('The item’s information couldn’t be retrieved.', err.message);
+  }
+}
+
+function openItemContextMenu(e, el) {
+  const path = el.dataset.path;
+  if (!path) return;
+  if (!state.selection.has(path)) selectOnly(path);
+  const sel = selectionInOrder();
+  if (!sel.length && findItem(path)) sel.push(findItem(path));
+  const inTrash = state.location.kind === 'trash';
+  const single = sel.length === 1 ? sel[0] : null;
+  const items = [];
+  if (inTrash) {
+    items.push(
+      { label: sel.length === 1 ? `Put Back “${truncate(sel[0].name, 26)}”` : `Put Back ${plural(sel.length, 'item')}`, icon: 'restore', disabled: !sel.length, onClick: restoreSelection },
+      { label: 'Quick Look', icon: 'eye', shortcut: 'Space', disabled: !sel.length, onClick: quickLookSelection },
+      { sep: true },
+      { label: 'Get Info', icon: 'info', disabled: !single, onClick: () => openInfo(single) },
+      { sep: true },
+      { label: 'Delete Immediately…', icon: 'trash', danger: true, disabled: !sel.length, onClick: deleteSelectionPermanently },
+    );
+  } else {
+    items.push(
+      { label: 'Open', icon: 'open', disabled: !single, onClick: () => openItem(single) },
+      { label: 'Quick Look', icon: 'eye', shortcut: 'Space', disabled: !sel.length, onClick: quickLookSelection },
+      { label: 'Open in Default App', icon: 'open', disabled: !single || single.isDirectory, onClick: () => openWithDefault(single) },
+      { sep: true },
+      { label: 'Get Info', icon: 'info', shortcut: '⌘I', disabled: !single, onClick: () => openInfo(single) },
+      { label: 'Rename', icon: 'pencil', shortcut: '↵', disabled: !single, onClick: renameSelected },
+      { label: 'Duplicate', icon: 'copy', shortcut: '⌘D', disabled: !sel.length, onClick: duplicateSelection },
+      { sep: true },
+      { tags: {
+        active: TAG_COLORS.filter((t) => sel.length && sel.every((i) => getTags(i.path).includes(t))),
+        onToggle: (tag, add) => { toggleTagForPaths(sel.map((i) => i.path), tag, add); },
+      } },
+      { sep: true },
+      { label: 'Copy', icon: 'copy', shortcut: '⌘C', disabled: !sel.length, onClick: () => copySelection(false) },
+      { label: 'Copy Path', icon: 'copy', disabled: !sel.length, onClick: copyPathOfSelection },
+      { label: revealLabel(), icon: 'folder', disabled: !single, onClick: () => revealItem(single) },
+      { sep: true },
+      { label: 'Move to Trash', icon: 'trash', shortcut: '⌘⌫', disabled: !sel.length, danger: true, onClick: trashSelection },
+    );
+  }
+  openCtxMenu(items, e.clientX, e.clientY);
+}
+
+function openBackgroundContextMenu(e) {
+  const inTrash = state.location.kind === 'trash';
+  const items = [];
+  if (inTrash) {
+    items.push(
+      { label: 'New Folder', icon: 'folder-plus', disabled: true },
+      { sep: true },
+      { label: 'Paste Item', icon: 'paste', shortcut: '⌘V', disabled: true },
+      { sep: true },
+      { label: 'Show View Options', icon: 'sort', onClick: openSettings },
+      { label: state.showHidden ? 'Hide Hidden Files' : 'Show Hidden Files', icon: 'eye', onClick: toggleHidden },
+      { sep: true },
+      { label: 'Empty Trash…', icon: 'trash', danger: true, disabled: !(state.info && state.info.trashCount > 0), onClick: emptyTrash },
+    );
+  } else {
+    const canNew = state.location.kind === 'folder' && state.cwd && !state.search.active;
+    items.push(
+      { label: 'New Folder', icon: 'folder-plus', shortcut: '⇧⌘N', disabled: !canNew, onClick: newFolder },
+      { sep: true },
+      { label: 'Get Info', icon: 'info', disabled: state.search.active || state.location.kind !== 'folder', onClick: () => openInfoForPath(state.cwd) },
+      { label: 'Paste Item', icon: 'paste', shortcut: '⌘V', disabled: !canPaste(), onClick: pasteInCwd },
+      { sep: true },
+      { label: 'Show View Options', icon: 'sort', onClick: openSettings },
+      { label: state.showHidden ? 'Hide Hidden Files' : 'Show Hidden Files', icon: 'eye', shortcut: '⇧⌘.', onClick: toggleHidden },
+      { sep: true },
+      { label: 'Copy Path', icon: 'copy', onClick: copyPathOfSelection },
+      { label: revealLabel(), icon: 'folder', disabled: state.location.kind !== 'folder' || !state.cwd, onClick: () => revealItem({ path: state.cwd, name: locationTitle() }) },
+    );
+  }
+  openCtxMenu(items, e.clientX, e.clientY);
+}
+
+function openSortMenu(anchor) {
+  const rect = anchor.getBoundingClientRect();
+  const items = [
+    { label: 'Name', checked: state.sortKey === 'name', onClick: () => setSort('name', 'asc') },
+    { label: 'Kind', checked: state.sortKey === 'kind', onClick: () => setSort('kind', 'asc') },
+    { label: 'Date Modified', checked: state.sortKey === 'date', onClick: () => setSort('date', 'asc') },
+    { label: 'Size', checked: state.sortKey === 'size', onClick: () => setSort('size', 'asc') },
+    { sep: true },
+    { label: state.sortDir === 'asc' ? 'Reverse Order' : 'Normal Order', onClick: () => setSort(state.sortKey, state.sortDir === 'asc' ? 'desc' : 'asc') },
+    { sep: true },
+    { label: 'Keep Folders on Top', checked: state.keepFoldersTop, onClick: toggleKeepFoldersTop },
+  ];
+  openFloatingMenu(items, rect.left, rect.bottom + 6, 'sort');
+}
+
+function openMoreMenu(anchor) {
+  const rect = anchor.getBoundingClientRect();
+  const sel = selectedItems();
+  const single = sel.length === 1 ? sel[0] : null;
+  const inTrash = state.location.kind === 'trash';
+  let items;
+  if (inTrash) {
+    items = [
+      { label: 'Put Back', disabled: !sel.length, onClick: restoreSelection },
+      { label: 'Quick Look', shortcut: 'Space', disabled: !sel.length, onClick: quickLookSelection },
+      { label: 'Get Info', shortcut: '⌘I', disabled: !single, onClick: () => openInfo(single) },
+      { sep: true },
+      { label: 'Delete Immediately…', danger: true, disabled: !sel.length, onClick: deleteSelectionPermanently },
+      { sep: true },
+      { label: 'Empty Trash…', danger: true, disabled: !(state.info && state.info.trashCount > 0), onClick: emptyTrash },
+    ];
+  } else {
+    items = [
+      { label: 'New Folder', shortcut: '⇧⌘N', disabled: state.location.kind !== 'folder' || state.search.active, onClick: newFolder },
+      { sep: true },
+      { label: 'Get Info', shortcut: '⌘I', disabled: !single, onClick: () => openInfo(single) },
+      { label: 'Rename', shortcut: '↵', disabled: !single, onClick: renameSelected },
+      { label: 'Duplicate', shortcut: '⌘D', disabled: !sel.length, onClick: duplicateSelection },
+      { sep: true },
+      { label: 'Copy', shortcut: '⌘C', disabled: !sel.length, onClick: () => copySelection(false) },
+      { label: 'Cut', shortcut: '⌘X', disabled: !sel.length, onClick: () => copySelection(true) },
+      { label: 'Paste', shortcut: '⌘V', disabled: !canPaste(), onClick: pasteInCwd },
+      { sep: true },
+      { label: 'Move to Trash', shortcut: '⌘⌫', disabled: !sel.length, danger: true, onClick: trashSelection },
+      { sep: true },
+      { label: state.showHidden ? 'Hide Hidden Files' : 'Show Hidden Files', checked: state.showHidden, onClick: toggleHidden },
+      { label: 'Show View Options', onClick: openSettings },
+    ];
+  }
+  openFloatingMenu(items, rect.right - 232, rect.bottom + 6, 'more');
+}
+
+function openShareMenu(anchor) {
+  const rect = anchor.getBoundingClientRect();
+  const sel = selectedItems();
+  const single = sel.length === 1 ? sel[0] : null;
+  const items = [
+    { label: sel.length > 1 ? `Copy ${sel.length} Paths` : 'Copy Path', disabled: !sel.length && !(state.location.kind === 'folder' && state.cwd), onClick: copyPathOfSelection },
+    { label: revealLabel(), disabled: !single, onClick: () => revealItem(single) },
+    { label: 'Open in Default App', disabled: !single || single.isDirectory, onClick: () => openWithDefault(single) },
+    { sep: true },
+    { label: 'AirDrop', shortcut: 'Unavailable', disabled: true },
+  ];
+  openFloatingMenu(items, rect.right - 232, rect.bottom + 6, 'share');
+}
+
+/* ------------------------------------------------------------------ */
+/* Menu bar menu definitions                                           */
+/* ------------------------------------------------------------------ */
+
+function buildMenu(id) {
+  const sel = selectedItems();
+  const inTrash = state.location.kind === 'trash';
+  const sf = (state.info && state.info.specialFolders) || {};
+  const single = sel.length === 1 ? sel[0] : null;
+  switch (id) {
+    case 'apple':
+      return [
+        { label: 'About This Mac', onClick: openAbout },
+        { sep: true },
+        { label: 'System Settings…', onClick: openSettings },
+        { label: 'App Store…', onClick: () => unavailable('App Store') },
+        { sep: true },
+        { label: 'Sleep', onClick: () => unavailable('Sleep') },
+        { label: 'Restart…', onClick: () => unavailable('Restart') },
+        { label: 'Shut Down…', onClick: () => unavailable('Shut Down') },
+        { sep: true },
+        { label: 'Lock Screen', shortcut: '⌃⌘Q', onClick: () => unavailable('Lock Screen') },
+      ];
+    case 'finder':
+      return [
+        { label: 'About Finder', onClick: openAbout },
+        { sep: true },
+        { label: 'Settings…', shortcut: '⌘,', onClick: openSettings },
+        { sep: true },
+        { label: 'Empty Trash…', disabled: !(state.info && state.info.trashCount > 0), onClick: emptyTrash },
+        { sep: true },
+        { label: 'Hide Finder', shortcut: '⌘H', disabled: true },
+        { label: 'Quit Finder', shortcut: '⌘Q', onClick: () => showToast('Finder keeps running so you can browse your files.', { duration: 2600 }) },
+      ];
+    case 'file':
+      return [
+        { label: 'New Finder Window', shortcut: '⌘N', onClick: restoreWindow },
+        { label: 'New Folder', shortcut: '⇧⌘N', disabled: inTrash || state.location.kind !== 'folder' || state.search.active, onClick: newFolder },
+        { sep: true },
+        { label: 'Open', shortcut: '⌘O', disabled: !single, onClick: () => openItem(single) },
+        { label: 'Quick Look', shortcut: 'Space', disabled: !state.items.length && !sel.length, onClick: quickLookSelection },
+        { label: 'Get Info', shortcut: '⌘I', disabled: !single, onClick: () => openInfo(single) },
+        { label: 'Rename', shortcut: '↵', disabled: !single || inTrash, onClick: renameSelected },
+        { label: 'Duplicate', shortcut: '⌘D', disabled: !sel.length || inTrash, onClick: duplicateSelection },
+        { sep: true },
+        { label: inTrash ? 'Put Back' : 'Move to Trash', shortcut: '⌘⌫', disabled: !sel.length, onClick: () => (inTrash ? restoreSelection() : trashSelection()) },
+        { sep: true },
+        { label: 'Close Window', shortcut: '⌘W', onClick: () => setWindowState('closed') },
+        { sep: true },
+        { label: 'Find', shortcut: '⌘F', onClick: focusSearch },
+      ];
+    case 'edit':
+      return [
+        { label: 'Undo', shortcut: '⌘Z', disabled: !state.lastUndo, onClick: undoLast },
+        { label: 'Redo', shortcut: '⇧⌘Z', disabled: true },
+        { sep: true },
+        { label: 'Cut', shortcut: '⌘X', disabled: !sel.length || inTrash, onClick: () => copySelection(true) },
+        { label: 'Copy', shortcut: '⌘C', disabled: !sel.length || inTrash, onClick: () => copySelection(false) },
+        { label: 'Paste', shortcut: '⌘V', disabled: !canPaste(), onClick: pasteInCwd },
+        { label: 'Select All', shortcut: '⌘A', disabled: !state.items.length, onClick: selectAll },
+        { sep: true },
+        { label: 'Copy Path', shortcut: '⌥⌘C', onClick: copyPathOfSelection },
+        { label: 'Tags…', disabled: !sel.length || inTrash, onClick: () => openTagPicker(els.btnTag) },
+      ];
+    case 'view':
+      return [
+        { label: 'as Icons', shortcut: '⌘1', checked: state.view === 'icon', onClick: () => setView('icon') },
+        { label: 'as List', shortcut: '⌘2', checked: state.view === 'list', onClick: () => setView('list') },
+        { label: 'as Columns', shortcut: '⌘3', checked: state.view === 'column', onClick: () => setView('column') },
+        { label: 'as Gallery', shortcut: '⌘4', checked: state.view === 'gallery', onClick: () => setView('gallery') },
+        { sep: true },
+        { label: 'Sort by Name', checked: state.sortKey === 'name', onClick: () => setSort('name', 'asc') },
+        { label: 'Sort by Kind', checked: state.sortKey === 'kind', onClick: () => setSort('kind', 'asc') },
+        { label: 'Sort by Date Modified', checked: state.sortKey === 'date', onClick: () => setSort('date', 'asc') },
+        { label: 'Sort by Size', checked: state.sortKey === 'size', onClick: () => setSort('size', 'asc') },
+        { sep: true },
+        { label: 'Keep Folders on Top', checked: state.keepFoldersTop, onClick: toggleKeepFoldersTop },
+        { sep: true },
+        { label: state.showSidebar ? 'Hide Sidebar' : 'Show Sidebar', shortcut: '⌥⌘S', onClick: toggleSidebar },
+        { label: state.showPathbar ? 'Hide Path Bar' : 'Show Path Bar', shortcut: '⌥⌘P', onClick: togglePathbar },
+        { label: state.showHidden ? 'Hide Hidden Files' : 'Show Hidden Files', shortcut: '⇧⌘.', onClick: toggleHidden },
+      ];
+    case 'go': {
+      const items = [
+        { label: 'Back', shortcut: '⌘[', disabled: state.historyIndex <= 0, onClick: goBack },
+        { label: 'Forward', shortcut: '⌘]', disabled: state.historyIndex >= state.history.length - 1, onClick: goForward },
+        { label: 'Enclosing Folder', shortcut: '⌘↑', disabled: inTrash || (!state.cwd && state.location.kind !== 'tag'), onClick: goUp },
+        { sep: true },
+      ];
+      if (sf.home) items.push({ label: 'Home', shortcut: '⇧⌘H', onClick: () => navigate(sf.home) });
+      if (sf.desktop) items.push({ label: 'Desktop', shortcut: '⇧⌘D', onClick: () => navigate(sf.desktop) });
+      if (sf.documents) items.push({ label: 'Documents', shortcut: '⇧⌘O', onClick: () => navigate(sf.documents) });
+      if (sf.downloads) items.push({ label: 'Downloads', shortcut: '⌥⌘L', onClick: () => navigate(sf.downloads) });
+      if (sf.applications) items.push({ label: 'Applications', shortcut: '⇧⌘A', onClick: () => navigate(sf.applications) });
+      if (sf.pictures) items.push({ label: 'Pictures', onClick: () => navigate(sf.pictures) });
+      if (sf.music) items.push({ label: 'Music', onClick: () => navigate(sf.music) });
+      if (sf.videos) items.push({ label: 'Videos', onClick: () => navigate(sf.videos) });
+      items.push({ sep: true });
+      items.push({ label: 'Trash', shortcut: '⇧⌘⌫', onClick: () => navigate({ kind: 'trash' }) });
+      for (const d of (state.info && state.info.drives) || []) {
+        if (!d.isSystem) items.push({ label: d.name, onClick: () => navigate(d.path) });
+      }
+      return items;
+    }
+    case 'window':
+      return [
+        { label: 'Minimize', shortcut: '⌘M', disabled: state.windowState !== 'normal', onClick: () => setWindowState('minimized') },
+        { label: 'Zoom', disabled: state.windowState === 'closed', onClick: toggleZoom },
+        { sep: true },
+        { label: state.showSidebar ? 'Hide Sidebar' : 'Show Sidebar', onClick: toggleSidebar },
+        { sep: true },
+        { label: state.windowState === 'normal' ? 'Bring All to Front' : 'Show Finder Window', onClick: restoreWindow },
+        { sep: true },
+        { label: truncate(locationTitle(), 30), checked: state.windowState === 'normal', disabled: true, onClick: () => {} },
+      ];
+    case 'help':
+      return [
+        { label: 'Keyboard Shortcuts', onClick: openShortcuts },
+        { sep: true },
+        { label: 'About This Demo', onClick: openAbout },
+      ];
+    default:
+      return [];
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                            */
+/* ------------------------------------------------------------------ */
+
+function closeSettings() {
+  if (!state.settings) return;
+  closeModal(state.settings.modal, { immediate: true });
+  state.settings = null;
+}
+
+function openSettings() {
+  if (state.settings) { closeModal(state.settings.modal, { immediate: true }); state.settings = null; }
+  const layer = createOverlayLayer(`<div class="settings-window" role="dialog" aria-modal="true" aria-label="Finder Settings">
+    <div class="panel-head">
+      <button class="panel-close" type="button" data-close aria-label="Close"><span>×</span></button>
+      <span class="panel-title">Finder Settings</span>
+    </div>
+    <div class="settings-body">
+      <div class="set-section-title">Appearance</div>
+      <div class="set-group">
+        <div class="set-row">
+          <div class="set-label">Appearance<small>Choose how windows, menus and the sidebar look.</small></div>
+          <div class="seg" data-seg="theme">
+            <button class="seg-btn" type="button" data-value="light">Light</button>
+            <button class="seg-btn" type="button" data-value="dark">Dark</button>
+            <button class="seg-btn" type="button" data-value="auto">Auto</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">Default view<small>The layout used to show items in a folder.</small></div>
+          <div class="seg" data-seg="view">
+            <button class="seg-btn" type="button" data-value="icon">Icons</button>
+            <button class="seg-btn" type="button" data-value="list">List</button>
+            <button class="seg-btn" type="button" data-value="column">Columns</button>
+            <button class="seg-btn" type="button" data-value="gallery">Gallery</button>
+          </div>
+        </div>
+      </div>
+      <div class="set-section-title">Sidebar &amp; Items</div>
+      <div class="set-group">
+        <div class="set-row"><div class="set-label">Show sidebar</div><input class="switch" type="checkbox" data-set="showSidebar" aria-label="Show sidebar"></div>
+        <div class="set-row"><div class="set-label">Show path bar</div><input class="switch" type="checkbox" data-set="showPathbar" aria-label="Show path bar"></div>
+        <div class="set-row"><div class="set-label">Show hidden files<small>Files and folders whose names begin with a dot.</small></div><input class="switch" type="checkbox" data-set="showHidden" aria-label="Show hidden files"></div>
+        <div class="set-row"><div class="set-label">Keep folders on top<small>When sorting items inside a folder.</small></div><input class="switch" type="checkbox" data-set="keepFoldersTop" aria-label="Keep folders on top"></div>
+      </div>
+      <div class="set-footer">
+        <span class="hint">Settings are remembered in this browser.</span>
+        <button class="mac-btn" type="button" data-reset>Reset All</button>
+      </div>
+    </div>
+  </div>`);
+  const el = layer.firstElementChild;
+  let entry = null;
+  entry = registerModal({
+    layer, el,
+    onKey: (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(entry); } },
+    onClose: () => { if (state.settings && state.settings.modal === entry) state.settings = null; },
+  });
+  state.settings = { layer, el, modal: entry };
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeModal(entry); });
+  el.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close]')) { closeModal(entry); return; }
+    const segBtn = e.target.closest('.seg-btn');
+    if (segBtn) {
+      const seg = segBtn.closest('.seg');
+      if (seg.dataset.seg === 'theme') setTheme(segBtn.dataset.value);
+      else if (seg.dataset.seg === 'view') { setView(segBtn.dataset.value); syncSettingsUI(); }
+      return;
+    }
+    if (e.target.closest('[data-reset]')) {
+      state.theme = 'auto';
+      state.view = 'icon';
+      state.sortKey = 'name';
+      state.sortDir = 'asc';
+      state.showHidden = false;
+      state.showPathbar = true;
+      state.showSidebar = true;
+      state.sidebarWidth = 222;
+      state.keepFoldersTop = true;
+      savePrefs();
+      applyTheme();
+      applySidebarState();
+      reSortAll();
+      updateViewSwitch();
+      render();
+      syncSettingsUI();
+    }
+  });
+  el.addEventListener('change', (e) => {
+    const sw = e.target.closest('[data-set]');
+    if (!sw) return;
+    const key = sw.dataset.set;
+    if (key === 'showHidden' && state.showHidden !== sw.checked) { toggleHidden(); return; }
+    if (key === 'showSidebar' && state.showSidebar !== sw.checked) { toggleSidebar(); return; }
+    if (key === 'showPathbar' && state.showPathbar !== sw.checked) { togglePathbar(); return; }
+    if (key === 'keepFoldersTop' && state.keepFoldersTop !== sw.checked) { toggleKeepFoldersTop(); return; }
+    syncSettingsUI();
+  });
+  syncSettingsUI();
+}
+
+function syncSettingsUI() {
+  const s = state.settings;
+  if (!s || !s.el || !s.el.isConnected) return;
+  const el = s.el;
+  $$('.seg', el).forEach((seg) => {
+    const kind = seg.dataset.seg;
+    const cur = kind === 'theme' ? state.theme : kind === 'view' ? state.view : null;
+    $$('.seg-btn', seg).forEach((b) => b.classList.toggle('active', b.dataset.value === cur));
+  });
+  $$('[data-set]', el).forEach((sw) => {
+    const key = sw.dataset.set;
+    sw.checked = key === 'showHidden' ? state.showHidden
+      : key === 'showSidebar' ? state.showSidebar
+        : key === 'showPathbar' ? state.showPathbar
+          : key === 'keepFoldersTop' ? state.keepFoldersTop
+            : false;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyboard shortcuts, About                                           */
+/* ------------------------------------------------------------------ */
+
+function openShortcuts() {
+  const groups = [
+    ['Navigate', [
+      ['Back', '⌘['], ['Forward', '⌘]'], ['Enclosing folder', '⌘↑'], ['Home', '⇧⌘H'],
+      ['Desktop', '⇧⌘D'], ['Downloads', '⌥⌘L'], ['Search', '⌘F'],
+    ]],
+    ['View', [
+      ['as Icons', '⌘1'], ['as List', '⌘2'], ['as Columns', '⌘3'], ['as Gallery', '⌘4'],
+      ['Show / hide sidebar', '⌥⌘S'], ['Show / hide path bar', '⌥⌘P'], ['Show / hide hidden files', '⇧⌘.'], ['Quick Look', 'Space'],
+    ]],
+    ['Organize', [
+      ['New folder', '⇧⌘N'], ['Rename', '↵'], ['Duplicate', '⌘D'], ['Move to Trash', '⌘⌫'],
+      ['Get Info', '⌘I'], ['Copy', '⌘C'], ['Cut', '⌘X'], ['Paste', '⌘V'],
+      ['Select all', '⌘A'], ['Copy path', '⌥⌘C'], ['Undo', '⌘Z'],
+    ]],
+  ];
+  const layer = createOverlayLayer(`<div class="settings-window" style="width:min(660px, calc(100vw - 36px))" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+    <div class="panel-head">
+      <button class="panel-close" type="button" data-close aria-label="Close"><span>×</span></button>
+      <span class="panel-title">Keyboard Shortcuts</span>
+    </div>
+    <div class="settings-body">
+      <div class="shortcuts-grid">
+        ${groups.map(([title, rows]) => `<div><h4>${esc(title)}</h4>${rows.map(([label, key]) => `<div class="shortcut-row"><span>${esc(label)}</span><kbd>${esc(key)}</kbd></div>`).join('')}</div>`).join('')}
+      </div>
+      <div class="set-footer"><span class="hint">On Windows and Linux, use Ctrl in place of ⌘ and Alt in place of ⌥.</span></div>
+    </div>
+  </div>`);
+  const el = layer.firstElementChild;
+  let entry = null;
+  entry = registerModal({
+    layer, el,
+    onKey: (e) => { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); closeModal(entry); } },
+  });
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeModal(entry); });
+  el.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeModal(entry); });
+}
+
+function openAbout() {
+  const info = state.info || {};
+  const os = info.platform === 'win32' ? `Windows · ${info.hostname || ''}`
+    : info.platform === 'darwin' ? `macOS · ${info.hostname || ''}` : `Linux · ${info.hostname || ''}`;
+  const layer = createOverlayLayer(`<div class="about-window" role="dialog" aria-modal="true" aria-label="About Finder">
+    <button class="panel-close" type="button" data-close aria-label="Close"><span>×</span></button>
+    <div class="about-logo">${appleLogo(74)}</div>
+    <h2>Finder</h2>
+    <div class="about-sub">Version 1.0 — macOS-style file manager</div>
+    <dl class="about-specs">
+      <div class="as-row"><dt>Runtime</dt><dd>${esc(`Node.js ${info.node || ''}`)}</dd></div>
+      <div class="as-row"><dt>System</dt><dd>${esc(os)}</dd></div>
+      <div class="as-row"><dt>Display</dt><dd>${esc(`${window.screen.width} × ${window.screen.height}`)} · ${window.devicePixelRatio || 1}x</dd></div>
+      <div class="as-row"><dt>Home</dt><dd>${esc(info.home || '')}</dd></div>
+      <div class="as-row"><dt>Built with</dt><dd>Zero dependencies</dd></div>
+    </dl>
+    <div class="about-actions"><button class="mac-btn primary" type="button" data-close>OK</button></div>
+  </div>`);
+  const el = layer.firstElementChild;
+  let entry = null;
+  entry = registerModal({
+    layer, el,
+    onKey: (e) => { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); closeModal(entry); } },
+  });
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeModal(entry); });
+  el.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeModal(entry); });
+}
+
+/* ------------------------------------------------------------------ */
+/* Window controls & sidebar resizer                                   */
+/* ------------------------------------------------------------------ */
+
+function initWindowControls() {
+  els.traffic.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tl]');
+    if (!b) return;
+    const act = b.dataset.tl;
+    if (act === 'close') setWindowState('closed');
+    else if (act === 'min') { if (state.windowState === 'normal') setWindowState('minimized'); else restoreWindow(); }
+    else if (act === 'zoom') toggleZoom();
+  });
+  els.toolbar.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, input, .search-box, .view-switch, .tb-title')) return;
+    toggleZoom();
+  });
+  els.win.addEventListener('animationend', () => { els.win.style.animation = 'none'; }, { once: true });
+}
+
+function initSidebarResizer() {
+  const rz = els.sidebarResizer;
+  let startX = 0;
+  let startW = 0;
+  let dragging = false;
+  const onMove = (e) => {
+    if (!dragging) return;
+    const w = clamp(startW + (e.clientX - startX), 168, 380);
+    state.sidebarWidth = Math.round(w);
+    els.win.style.setProperty('--sidebar-w', `${state.sidebarWidth}px`);
+  };
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    els.win.classList.remove('is-resizing');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    savePrefs();
+  };
+  rz.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !state.showSidebar) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startW = els.sidebar.getBoundingClientRect().width;
+    try { rz.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    els.win.classList.add('is-resizing');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  });
+  rz.addEventListener('pointermove', onMove);
+  rz.addEventListener('pointerup', onUp);
+  rz.addEventListener('pointercancel', onUp);
+  rz.addEventListener('dblclick', () => {
+    state.sidebarWidth = 222;
+    els.win.style.setProperty('--sidebar-w', `${state.sidebarWidth}px`);
+    savePrefs();
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* List view expansion                                                 */
+/* ------------------------------------------------------------------ */
+
+async function toggleExpand(path, force) {
+  const item = findItem(path);
+  if (!item || !item.isDirectory) return;
+  const open = force != null ? force : !state.expanded.has(path);
+  if (!open) {
+    state.expanded.delete(path);
+    renderContent({ preserveScroll: true });
+    updateStatus();
+    return;
+  }
+  if (!state.childCache.has(path)) {
+    try {
+      const listing = await api(`/api/list?path=${encodeURIComponent(path)}`);
+      state.childCache.set(path, listing.items);
+    } catch (err) {
+      showToast(`Can’t open “${truncate(item.name, 32)}”. ${err.message}`, { duration: 3400 });
+      return;
+    }
+  }
+  state.expanded.add(path);
+  renderContent({ preserveScroll: true });
+  updateStatus();
+  rebuildIndex();
+  scrollPathIntoView(path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Event wiring: content, sidebar, path bar, toolbar                   */
+/* ------------------------------------------------------------------ */
+
+function onContentClick(e) {
+  if (inlineRenameState) return;
+  const actionEl = e.target.closest('[data-action]');
+  if (actionEl) {
+    if (actionEl.dataset.action === 'go-home' && state.info) navigate(state.info.home);
+    return;
+  }
+  const disc = e.target.closest('.disclosure');
+  if (disc) {
+    const row = disc.closest('.list-row');
+    if (row && row.dataset.dir === '1') toggleExpand(row.dataset.path);
+    return;
+  }
+  const sortCol = e.target.closest('.list-col[data-sort]');
+  if (sortCol) { setSort(sortCol.dataset.sort); return; }
+  const pathEl = e.target.closest('[data-path]');
+  if (pathEl && els.content.contains(pathEl)) {
+    const path = pathEl.dataset.path;
+    const view = effectiveView();
+    if (e.metaKey || e.ctrlKey) { toggleSelect(path); return; }
+    if (e.shiftKey) { selectRange(path); return; }
+    const item = findItem(path);
+    if (view === 'column' && item && item.isDirectory && state.location.kind === 'folder' && !state.search.active) {
+      selectOnly(path);
+      navigate({ kind: 'folder', path: item.path }, { push: true });
+      return;
+    }
+    selectOnly(path);
+    return;
+  }
+  if (e.target.closest('.view, .empty-state')) clearSelection();
+}
+
+function onContentDblClick(e) {
+  if (inlineRenameState) return;
+  if (e.target.closest('.disclosure, .list-col, .empty-state, [data-action], input')) return;
+  const pathEl = e.target.closest('[data-path]');
+  if (!pathEl || !els.content.contains(pathEl)) return;
+  const item = findItem(pathEl.dataset.path);
+  if (item) openItem(item);
+}
+
+function onContentContextMenu(e) {
+  if (inlineRenameState) return;
+  if (e.target.closest('input')) return;
+  const pathEl = e.target.closest('[data-path]');
+  if (pathEl && els.content.contains(pathEl)) {
+    e.preventDefault();
+    openItemContextMenu(e, pathEl);
+    return;
+  }
+  if (e.target.closest('.view, .empty-state, .content')) {
+    e.preventDefault();
+    openBackgroundContextMenu(e);
+  }
+}
+
+function initContentEvents() {
+  els.content.addEventListener('click', onContentClick);
+  els.content.addEventListener('dblclick', onContentDblClick);
+  els.content.addEventListener('contextmenu', onContentContextMenu);
+  // Replace broken image thumbnails with their vector fallback icons.
+  els.content.addEventListener('error', (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('thumb-img')) replaceBrokenThumb(t);
+  }, true);
+}
+
+function initSidebarEvents() {
+  els.sidebarContent.addEventListener('click', (e) => {
+    const el = e.target.closest('.sb-item');
+    if (!el) return;
+    if (inlineRenameState) { inlineRenameState.input.blur(); return; }
+    if (state.windowState !== 'normal') restoreWindow();
+    const kind = el.dataset.navKind;
+    if (kind === 'tag') navigate({ kind: 'tag', tag: el.dataset.navTag });
+    else if (kind === 'trash') navigate({ kind: 'trash' });
+    else navigate({ kind: 'folder', path: el.dataset.navPath });
+  });
+  els.sidebarContent.addEventListener('contextmenu', (e) => {
+    const el = e.target.closest('.sb-item');
+    if (!el) return;
+    e.preventDefault();
+    const kind = el.dataset.navKind;
+    if (kind === 'trash') {
+      openCtxMenu([
+        { label: 'Open Trash', icon: 'trash', onClick: () => navigate({ kind: 'trash' }) },
+        { sep: true },
+        { label: 'Empty Trash…', icon: 'trash', danger: true, disabled: !(state.info && state.info.trashCount > 0), onClick: emptyTrash },
+      ], e.clientX, e.clientY);
+    } else if (kind === 'tag') {
+      openCtxMenu([
+        { label: `Open “${TAG_LABELS[el.dataset.navTag]}” Tag`, icon: 'tag', onClick: () => navigate({ kind: 'tag', tag: el.dataset.navTag }) },
+      ], e.clientX, e.clientY);
+    } else {
+      const p = el.dataset.navPath;
+      openCtxMenu([
+        { label: `Open “${el.title || el.querySelector('.sb-label').textContent}”`, icon: 'folder', onClick: () => navigate({ kind: 'folder', path: p }) },
+        { sep: true },
+        {
+          label: 'Copy Path', icon: 'copy',
+          onClick: async () => {
+            const ok = await copyText(p);
+            showToast(ok ? 'Copied path to clipboard' : 'Couldn’t copy to the clipboard', { duration: 2000 });
+          },
+        },
+        { label: revealLabel(), icon: 'folder', onClick: () => revealItem({ path: p, name: el.title || p }) },
+      ], e.clientX, e.clientY);
+    }
+  });
+  els.pathbar.addEventListener('click', (e) => {
+    const seg = e.target.closest('[data-nav-path]');
+    if (!seg) return;
+    navigate({ kind: 'folder', path: seg.dataset.navPath });
+  });
+  els.pathbar.addEventListener('contextmenu', (e) => {
+    const seg = e.target.closest('[data-nav-path]');
+    if (!seg) return;
+    e.preventDefault();
+    const p = seg.dataset.navPath;
+    openCtxMenu([
+      { label: 'Open', icon: 'folder', onClick: () => navigate({ kind: 'folder', path: p }) },
+      { label: 'Copy Path', icon: 'copy', onClick: async () => { const ok = await copyText(p); showToast(ok ? 'Copied path to clipboard' : 'Couldn’t copy to the clipboard', { duration: 2000 }); } },
+      { label: revealLabel(), icon: 'folder', onClick: () => revealItem({ path: p, name: seg.title || p }) },
+    ], e.clientX, e.clientY);
+  });
+}
+
+function toggleFloating(anchor, open, id) {
+  if (activePopup && activePopup.trigger === anchor) { closePopup(); return; }
+  open(anchor);
+  if (activePopup) { activePopup.trigger = anchor; activePopup.id = id; }
+}
+
+function initToolbarEvents() {
+  els.btnSidebar.addEventListener('click', toggleSidebar);
+  els.btnBack.addEventListener('click', goBack);
+  els.btnForward.addEventListener('click', goForward);
+  els.tbTitle.addEventListener('click', () => { if (!els.tbTitle.disabled) goUp(); });
+  els.viewSwitch.addEventListener('click', (e) => {
+    const b = e.target.closest('.vs-btn');
+    if (b) setView(b.dataset.view);
+  });
+  els.btnSort.addEventListener('click', () => toggleFloating(els.btnSort, openSortMenu, 'sort'));
+  els.btnShare.addEventListener('click', () => toggleFloating(els.btnShare, openShareMenu, 'share'));
+  els.btnMore.addEventListener('click', () => toggleFloating(els.btnMore, openMoreMenu, 'more'));
+  els.btnTag.addEventListener('click', () => {
+    if (activePopup && activePopup.trigger === els.btnTag) { closePopup(); return; }
+    openTagPicker(els.btnTag);
+  });
+
+  els.searchInput.addEventListener('input', onSearchInput);
+  els.searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.searchInput.value) exitSearch(); else els.searchInput.blur();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = els.searchInput.value.trim();
+      if (q) runSearch(q);
+    }
+  });
+  els.searchClear.addEventListener('click', () => { exitSearch(); els.searchInput.focus(); });
+}
+
+/* ------------------------------------------------------------------ */
+/* Event wiring: menu bar, status items, dock                          */
+/* ------------------------------------------------------------------ */
+
+function initMenubarEvents() {
+  els.menubarMenus.addEventListener('click', (e) => {
+    const trg = e.target.closest('.menu-trigger');
+    if (!trg) return;
+    if (activePopup && activePopup.type === 'menubar' && activePopup.id === trg.dataset.menu) { closePopup(); return; }
+    openMenuBar(trg.dataset.menu);
+  });
+  els.menubarMenus.addEventListener('pointerover', (e) => {
+    const trg = e.target.closest('.menu-trigger');
+    if (!trg || trg.contains(e.relatedTarget)) return;
+    if (activePopup && activePopup.type === 'menubar' && activePopup.id !== trg.dataset.menu) openMenuBar(trg.dataset.menu);
+  });
+  els.menubarStatus.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-status]');
+    if (!btn) return;
+    const s = btn.dataset.status;
+    if (s === 'search') { closePopup(); focusSearch(); }
+    else if (s === 'cc') { toggleCCPopover(btn); }
+    else if (s === 'wifi') {
+      state.ui.wifi = !state.ui.wifi;
+      const cc = $('#ccPopover');
+      if (cc) syncCCPopover(cc);
+      showToast(state.ui.wifi ? 'Wi-Fi is on' : 'Wi-Fi is off', { duration: 1800 });
+    } else if (s === 'battery') {
+      showToast('Battery is running on wall power.', { duration: 2200 });
+    }
+  });
+}
+
+function initDockEvents() {
+  els.dock.addEventListener('click', (e) => {
+    const b = e.target.closest('.dock-item');
+    if (!b) return;
+    const app = b.dataset.app;
+    if (app === 'finder') { restoreWindow(); return; }
+    if (app === 'trash') {
+      if (state.windowState !== 'normal') { setWindowState('normal'); refresh({ keepSelection: true, silent: true }); }
+      navigate({ kind: 'trash' });
+      return;
+    }
+    if (app === 'settings') {
+      if (state.windowState !== 'normal') { setWindowState('normal'); refresh({ keepSelection: true, silent: true }); }
+      openSettings();
+      return;
+    }
+    bounceDock(app);
+    if (app === 'calendar') {
+      const now = new Date();
+      showToast(`${DAYS_LONG[now.getDay()]}, ${MONTHS_LONG[now.getMonth()]} ${now.getDate()}, ${now.getFullYear()}`, { duration: 2600 });
+      return;
+    }
+    unavailable(b.dataset.label || app);
+  });
+}
+
+function initOutsideDismiss() {
+  document.addEventListener('pointerdown', (e) => {
+    if (!activePopup) return;
+    const p = activePopup;
+    if (p.el.contains(e.target)) return;
+    if (p.trigger && p.trigger.contains(e.target)) return;
+    if (p.type === 'menubar' && e.target.closest('.menu-trigger')) return;
+    if (p.id === 'cc' && e.target.closest('[data-status="cc"]')) return;
+    closePopup();
+  }, true);
+  window.addEventListener('resize', () => closePopup());
+  document.addEventListener('scroll', (e) => {
+    if (activePopup && !activePopup.el.contains(e.target)) closePopup();
+  }, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyboard shortcuts                                                  */
+/* ------------------------------------------------------------------ */
+
+function isTypingTarget(t) {
+  if (!t || !t.tagName) return false;
+  const tag = t.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || t.isContentEditable;
+}
+
+function openSelection() {
+  const sel = selectionInOrder();
+  if (!sel.length) return;
+  openItem(sel[0]);
+}
+
+function arrowNavigate(key, extend) {
+  const order = visibleOrderedPaths();
+  if (!order.length) return;
+  let idx = state.lastSelected ? order.findIndex((p) => samePath(p, state.lastSelected)) : -1;
+  if (idx < 0) idx = order.findIndex((p) => state.selection.has(p));
+  let cols = 1;
+  if (effectiveView() === 'icon') {
+    const grid = els.content.querySelector('.icon-grid');
+    if (grid) {
+      const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter((t) => t && t !== 'none');
+      cols = Math.max(1, tracks.length);
+    }
+  }
+  let next = idx;
+  if (key === 'ArrowRight') next = idx < 0 ? 0 : idx + 1;
+  else if (key === 'ArrowLeft') next = idx < 0 ? 0 : idx - 1;
+  else if (key === 'ArrowDown') next = idx < 0 ? 0 : idx + cols;
+  else if (key === 'ArrowUp') next = idx < 0 ? order.length - 1 : idx - cols;
+  next = clamp(next, 0, order.length - 1);
+  if (next === idx && state.selection.size) return;
+  const path = order[next];
+  if (extend) {
+    if (state.lastSelected && order.includes(state.lastSelected)) {
+      // Keep the anchor while extending the range.
+      const anchor = state.lastSelected;
+      const a = order.indexOf(anchor);
+      const [lo, hi] = a <= next ? [a, next] : [next, a];
+      state.selection = new Set(order.slice(lo, hi + 1));
+      syncSelection({ scroll: true });
+    } else {
+      selectRange(path);
+    }
+  } else {
+    selectOnly(path, { scroll: true });
+  }
+}
+
+function typeSelect(key) {
+  const now = Date.now();
+  if (now - state.typeBuf.time > 900) state.typeBuf.text = '';
+  state.typeBuf.text += key.toLowerCase();
+  state.typeBuf.time = now;
+  const prefix = state.typeBuf.text;
+  const order = visibleOrderedPaths();
+  let start = state.lastSelected ? order.findIndex((p) => samePath(p, state.lastSelected)) + 1 : 0;
+  for (let n = 0; n < order.length; n += 1) {
+    const p = order[(start + n) % order.length];
+    const it = findItem(p);
+    if (it && String(it.name).toLowerCase().startsWith(prefix)) {
+      selectOnly(p, { scroll: true });
+      return;
+    }
+  }
+}
+
+function handleModifiedShortcut(e, lower) {
+  const shift = e.shiftKey;
+  const alt = e.altKey;
+
+  // View modes
+  if (!shift && !alt && ['1', '2', '3', '4'].includes(lower)) {
+    setView(VIEW_KEYS[Number(lower) - 1]);
+    return true;
+  }
+  // Clipboard & editing
+  if (!alt && lower === 'a' && !shift) { selectAll(); return true; }
+  if (!alt && lower === 'c' && !shift) { if (state.selection.size) copySelection(false); return true; }
+  if (!alt && lower === 'x' && !shift) { if (state.selection.size) copySelection(true); return true; }
+  if (!alt && lower === 'v' && !shift) { if (canPaste()) pasteInCwd(); return true; }
+  if (!alt && lower === 'd' && !shift) { if (state.selection.size) duplicateSelection(); return true; }
+  if (!alt && lower === 'z' && !shift) { undoLast(); return true; }
+  if (!alt && lower === 'z' && shift) { return true; }
+  if (!alt && lower === 'i' && !shift) { const sel = selectionInOrder(); if (sel.length === 1) openInfo(sel[0]); return true; }
+  if (!alt && lower === 'f' && !shift) { focusSearch(); return true; }
+  if (!alt && lower === 'o' && !shift) { openSelection(); return true; }
+  if (!alt && lower === 'n' && shift) { if (state.location.kind === 'folder' && !state.search.active) newFolder(); return true; }
+  if (!alt && lower === 'n' && !shift) { restoreWindow(); return true; }
+  if (!alt && lower === 'w' && !shift) { setWindowState('closed'); return true; }
+  if (!alt && lower === 'm' && !shift) { if (state.windowState === 'normal') setWindowState('minimized'); return true; }
+  if (!alt && lower === 'q' && !shift) { showToast('Finder keeps running so you can browse your files.', { duration: 2400 }); return true; }
+  if (!alt && lower === ',' && !shift) { openSettings(); return true; }
+  if (lower === 'c' && alt && !shift) { copyPathOfSelection(); return true; }
+  if (lower === 's' && alt && !shift) { toggleSidebar(); return true; }
+  if (lower === 'p' && alt && !shift) { togglePathbar(); return true; }
+  if (lower === 'l' && alt && !shift) { const sf = state.info && state.info.specialFolders; if (sf && sf.downloads) navigate(sf.downloads); return true; }
+  if (lower === '.' && shift && !alt) { toggleHidden(); return true; }
+
+  // Go menu
+  if (lower === '[' && !shift && !alt) { goBack(); return true; }
+  if (lower === ']' && !shift && !alt) { goForward(); return true; }
+  if (e.key === 'ArrowUp' && !shift && !alt) { goUp(); return true; }
+  if (e.key === 'ArrowDown' && !shift && !alt) { openSelection(); return true; }
+  if (lower === 'h' && shift && !alt) { if (state.info) navigate(state.info.home); return true; }
+  if (lower === 'd' && shift && !alt) { const sf = state.info && state.info.specialFolders; if (sf && sf.desktop) navigate(sf.desktop); return true; }
+  if (lower === 'o' && shift && !alt) { const sf = state.info && state.info.specialFolders; if (sf && sf.documents) navigate(sf.documents); return true; }
+  if (lower === 'a' && shift && !alt) { const sf = state.info && state.info.specialFolders; if (sf && sf.applications) navigate(sf.applications); return true; }
+  if (e.key === 'Backspace' && shift && !alt) { navigate({ kind: 'trash' }); return true; }
+  if (e.key === 'Backspace' && !shift && !alt) {
+    if (state.location.kind === 'trash') restoreSelection();
+    else if (state.selection.size) trashSelection();
+    return true;
+  }
+  return false;
+}
+
+function initKeyboard() {
+  document.addEventListener('keydown', (e) => {
+    // 1. Modal dialogs and Quick Look receive every key first.
+    const modal = topModal();
+    if (modal) {
+      if (typeof modal.onKey === 'function') modal.onKey(e);
+      return;
+    }
+    if (inlineRenameState) return;
+
+    // 2. Escape closes transient popups.
+    if (activePopup && e.key === 'Escape') { e.preventDefault(); closePopup(); return; }
+
+    // 3. Inputs and search fields keep their native behavior.
+    if (isTypingTarget(e.target)) return;
+
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key;
+    const lower = key.length === 1 ? key.toLowerCase() : key;
+
+    if (mod) {
+      if (handleModifiedShortcut(e, lower)) e.preventDefault();
+      return;
+    }
+
+    if (key === ' ' || e.code === 'Space') {
+      e.preventDefault();
+      quickLookSelection();
+      return;
+    }
+    if (key === 'Escape') {
+      if (state.search.active) { exitSearch(); return; }
+      if (activePopup) { closePopup(); return; }
+      clearSelection();
+      return;
+    }
+    if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight') {
+      e.preventDefault();
+      arrowNavigate(key, e.shiftKey);
+      return;
+    }
+    if (key === 'Enter') {
+      if (e.altKey) { e.preventDefault(); openSelection(); return; }
+      const sel = selectionInOrder();
+      if (sel.length === 1 && state.location.kind !== 'trash') { e.preventDefault(); renameSelected(); }
+      else if (sel.length > 1) { e.preventDefault(); }
+      return;
+    }
+    if (key === 'F2') {
+      const sel = selectionInOrder();
+      if (sel.length === 1 && state.location.kind !== 'trash') { e.preventDefault(); renameSelected(); }
+      return;
+    }
+    if (key === 'Delete') {
+      if (state.location.kind === 'trash') { if (state.selection.size) deleteSelectionPermanently(); }
+      else if (state.selection.size) trashSelection();
+      e.preventDefault();
+      return;
+    }
+    if (key === 'Backspace') {
+      // Plain Backspace does not delete in Finder; Alt+Backspace does nothing either.
+      return;
+    }
+    if (key.length === 1 && !e.altKey && !e.metaKey && !e.ctrlKey && /[a-z0-9]/i.test(key)) {
+      typeSelect(key);
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Drag & drop                                                         */
+/* ------------------------------------------------------------------ */
+
+function clearDropTargets() {
+  $$('.drop-target', document).forEach((el) => el.classList.remove('drop-target'));
+  state.dropTarget = null;
+}
+
+function dropDestinationFor(e) {
+  const t = e.target && e.target.closest ? e.target : null;
+  if (!t) return null;
+  // Content items: only folders accept drops.
+  const itemEl = t.closest('[data-path][data-dir="1"]');
+  if (itemEl && els.content.contains(itemEl) && !state.search.active) {
+    const dest = itemEl.dataset.path;
+    if (state.dragPaths.some((p) => samePath(p, dest))) return null;
+    if (state.dragPaths.some((p) => isSameOrInside(dest, p))) return null;
+    return { el: itemEl, dest };
+  }
+  // Sidebar folders and drives.
+  const sb = t.closest('.sb-item[data-nav-kind="folder"]');
+  if (sb && els.sidebar.contains(sb)) {
+    const dest = sb.dataset.navPath;
+    if (dest && !state.dragPaths.some((p) => samePath(p, dest)) && !state.dragPaths.some((p) => isSameOrInside(dest, p))) {
+      return { el: sb, dest };
+    }
+  }
+  // Path bar segments.
+  const seg = t.closest('.path-seg[data-nav-path]');
+  if (seg && els.pathbar.contains(seg)) {
+    const dest = seg.dataset.navPath;
+    if (dest && !state.dragPaths.some((p) => samePath(p, dest)) && !state.dragPaths.some((p) => isSameOrInside(dest, p))) {
+      return { el: seg, dest };
+    }
+  }
+  // Toolbar title = enclosing folder.
+  if (t.closest('#tbTitle') && state.location.kind === 'folder' && state.listing && state.listing.parent && !state.search.active) {
+    const dest = state.listing.parent;
+    if (!state.dragPaths.some((p) => samePath(p, dest)) && !state.dragPaths.some((p) => isSameOrInside(dest, p))) {
+      return { el: els.tbTitle, dest };
+    }
+  }
+  return null;
+}
+
+function initDragAndDrop() {
+  els.content.addEventListener('dragstart', (e) => {
+    if (state.location.kind === 'trash') return;
+    const src = e.target.closest && e.target.closest('[data-path]');
+    if (!src || !els.content.contains(src)) return;
+    const path = src.dataset.path;
+    if (!path) return;
+    if (!state.selection.has(path)) selectOnly(path);
+    const paths = selectionInOrder().map((i) => i.path).filter(Boolean);
+    if (!paths.length) return;
+    state.dragPaths = paths;
+    try {
+      e.dataTransfer.effectAllowed = 'copyMove';
+      e.dataTransfer.setData('text/plain', paths.join('\n'));
+      e.dataTransfer.setData('application/x-finder-paths', JSON.stringify(paths));
+    } catch { /* ignore */ }
+    paths.forEach((p) => {
+      const el = [...els.content.querySelectorAll('[data-path]')].find((n) => n.dataset.path === p);
+      if (el) el.classList.add('dragging');
+    });
+  });
+
+  els.content.addEventListener('dragend', () => {
+    state.dragPaths = [];
+    $$('.dragging', els.content).forEach((el) => el.classList.remove('dragging'));
+    clearDropTargets();
+  });
+
+  document.addEventListener('dragover', (e) => {
+    if (!state.dragPaths.length) return;
+    const hit = dropDestinationFor(e);
+    if (!hit) { clearDropTargets(); return; }
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+    if (state.dropTarget !== hit.el) {
+      clearDropTargets();
+      hit.el.classList.add('drop-target');
+      state.dropTarget = hit.el;
+    }
+  });
+
+  document.addEventListener('dragleave', (e) => {
+    if (!state.dragPaths.length) return;
+    if (!e.relatedTarget) clearDropTargets();
+  });
+
+  document.addEventListener('drop', async (e) => {
+    if (!state.dragPaths.length) return;
+    const hit = dropDestinationFor(e);
+    const paths = state.dragPaths.slice();
+    state.dragPaths = [];
+    $$('.dragging', els.content).forEach((el) => el.classList.remove('dragging'));
+    clearDropTargets();
+    if (!hit) return;
+    e.preventDefault();
+    if (hit.el === els.tbTitle) {
+      // Move one level up; the selection is preserved through the refresh below.
+      await movePathsTo(paths, hit.dest);
+      return;
+    }
+    await movePathsTo(paths, hit.dest);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
+
+function initToolbarIcons() {
+  els.btnSidebar.innerHTML = glyph('sidebar', 19);
+  els.btnBack.innerHTML = glyph('chevron-left', 20);
+  els.btnForward.innerHTML = glyph('chevron-right', 20);
+  els.btnSort.innerHTML = glyph('sort', 19);
+  els.btnShare.innerHTML = glyph('share', 19);
+  els.btnTag.innerHTML = glyph('tag', 19);
+  els.btnMore.innerHTML = glyph('more', 19);
+  els.searchClear.innerHTML = glyph('x', 10);
+  $$('[data-glyph]', els.toolbar).forEach((el) => {
+    el.innerHTML = glyph(el.dataset.glyph, 17);
+  });
+  if (!els.tbTitle.querySelector('.tb-title-chev')) {
+    els.tbTitle.insertAdjacentHTML('beforeend', `<span class="tb-title-chev">${glyph('chevron-down', 11)}</span>`);
+  }
+}
+
+let clockTimer = null;
+let focusRefreshBusy = false;
+
+async function refreshOnFocus() {
+  if (focusRefreshBusy || !state.info || state.windowState !== 'normal') return;
+  if (state.search.active || inlineRenameState || state.dragPaths.length || modalStack.length) return;
+  if (Date.now() - state.lastRefresh < 1200) return;
+  focusRefreshBusy = true;
+  const scrolled = captureScroll();
+  try {
+    await refresh({ keepSelection: true, silent: true });
+    restoreScroll(scrolled);
+  } finally {
+    focusRefreshBusy = false;
+  }
+}
+
+async function initApp() {
+  injectSprite();
+  applyTheme();
+  buildMenubar();
+  buildDock();
+  applySidebarState();
+  initToolbarIcons();
+
+  initWindowControls();
+  initSidebarResizer();
+  initContentEvents();
+  initSidebarEvents();
+  initToolbarEvents();
+  initMenubarEvents();
+  initDockEvents();
+  initOutsideDismiss();
+  initKeyboard();
+  initDragAndDrop();
+
+  updateClock();
+  clockTimer = setInterval(updateClock, 15000);
+  initBattery();
+
+  if (mediaDark.addEventListener) {
+    mediaDark.addEventListener('change', () => { if (state.theme === 'auto') applyTheme(); });
+  } else if (mediaDark.addListener) {
+    mediaDark.addListener(() => { if (state.theme === 'auto') applyTheme(); });
+  }
+
+  try {
+    state.info = await api('/api/info');
+  } catch (err) {
+    els.content.innerHTML = `<div class="empty-state"><span class="es-ico">${glyph('alert', 56)}</span>` +
+      `<div class="es-title">Can’t Reach the Finder Service</div>` +
+      `<div class="es-sub">${esc(err.message || 'Start the local server and reload this page.')}</div></div>`;
+    return;
+  }
+
+  buildSidebar();
+  buildDock();
+  await loadTags();
+
+  let loc = readSavedLocation();
+  if (!loc) loc = { kind: 'folder', path: state.info.home };
+  if (loc.kind === 'folder' && !loc.path) loc = { kind: 'folder', path: state.info.home };
+
+  state.history = [{ ...loc }];
+  state.historyIndex = 0;
+  await applyHistoryLocation(loc);
+  // If the remembered folder no longer exists, fall back to the home folder.
+  if (state.error && loc.kind === 'folder' && !samePath(loc.path, state.info.home)) {
+    state.history = [{ kind: 'folder', path: state.info.home }];
+    state.historyIndex = 0;
+    await applyHistoryLocation(state.history[0]);
+  }
+  refreshTrashCount();
+  document.documentElement.classList.add('app-ready');
+
+  // Like Finder, pick up external changes when the window regains focus.
+  window.addEventListener('focus', () => { refreshOnFocus(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshOnFocus(); });
+}
+
+initApp();
+

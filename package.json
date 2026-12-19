@@ -1,0 +1,15 @@
+{
+  "name": "mac-finder-clone",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A macOS Finder-style file manager for your local file system.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:noopen": "node server.js --no-open"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

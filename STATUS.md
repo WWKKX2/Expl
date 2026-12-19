@@ -1,0 +1,278 @@
+# 项目状态与交接文档（STATUS）
+
+> 更新时间：2026-12-19 08:10 GMT+8
+> 当前阶段：**Web 版（Node.js + 原生前端）已完成并验证；Windows 原生版（Tauri 2 + Rust）尚未开工，处于 Phase 0 之前。**
+> 本文档用于把项目迁移到云电脑继续构建与开发，内容自包含；代码事实以当前工作区为准。
+
+---
+
+## 1. 一句话现状
+
+- 现有版本是 **零依赖 Node.js 本地服务 + 原生 HTML/CSS/ES Modules 前端** 的仿 macOS Finder 文件管理器，功能完整、可直接运行。
+- 当前计划路线（上一轮方案，待 Phase 0 验证）：**只做 Windows；用 Tauri 2 包住现有 UI，Rust 后端按 Arke 的分层与工程方式重写**，以最大限度保留 Finder 的玻璃、圆角、阴影、交通灯、Dock 等观感。
+- **Tauri / Rust 代码尚未创建**；本机没有安装 `cargo` / `rustc` / `rustup`；`src-tauri/` 不存在。
+- 当前目录**不是 Git 仓库**（没有 `.git`），复制到云电脑时直接拷贝整个文件夹即可（约 6.4 MB，无 `node_modules`）。
+
+---
+
+## 2. 立即运行（云电脑先验证现有版本）
+
+要求：Node.js ≥ 18（本机验证版本 v22.23.4），现代浏览器（Edge / Chrome 等）。
+
+```bash
+npm start              # 启动服务并自动打开默认浏览器
+npm run start:noopen   # 只启动服务
+# 打开 http://127.0.0.1:4173
+```
+
+- **无需 `npm install`**：`package.json` 没有任何 dependencies，这是刻意保持的状态，不要随意加包。
+- 当前交接时本机服务未在运行（`curl 127.0.0.1:4173` 无响应）；在云电脑上执行 `npm start` 即可。
+- 仓库自带 `demo-folder/`，进入该目录可体验全部功能，不必用个人文件试验。
+- 环境变量：`PORT`（默认 4173）、`HOST`（默认 127.0.0.1）、`FINDER_DATA_DIR`（默认 `~/.macfinder`，存放 `Trash/`、`trash.json`、`tags.json`）、`NO_OPEN=1`。
+- 偏好设置存浏览器 `localStorage`（键：`macfinder.prefs.v1`、`macfinder.location.v1`）。
+
+---
+
+## 3. 已完成内容
+
+### 3.1 功能
+
+- **窗口与桌面**：macOS 风格壁纸、毛玻璃菜单栏、控制中心、Dock（运行点、悬停放大、相邻联动、弹跳、垃圾桶满/空）、Finder 窗口（12px 圆角、投影、红黄绿交通灯、关闭/最小化/缩放、双击工具栏缩放、居中标题）。
+- **侧边栏**：Favorites、Locations（真实磁盘/卷）、Tags；显隐、拖拽调宽（168–380，双击复位 222）。
+- **工具栏**：侧边栏开关、后退/前进、居中标题、四视图切换、排序、分享、标签、更多、可展开搜索框；窄屏自动收起次要按钮。
+- **四种视图**：图标、列表（可展开层级/表头排序/行内重命名）、列（级联列+文件预览）、画廊（大预览+元数据+胶片条）。
+- **文件操作**：新建文件夹、重命名、复制/剪切/粘贴、复制副本、拖拽移动、移入废纸篓/放回/立即删除/清空、撤销 Toast、七色标签、递归名称搜索、快速查看（文本/图片/PDF/音视频/文件夹摘要）、显示简介、隐藏文件、打开方式、在资源管理器中显示。
+- **主题与持久化**：明/暗/跟随系统；设置面板（外观、默认视图、侧边栏、路径栏、隐藏文件、文件夹置顶、重置）。
+- **键盘**：macOS 快捷键标签（⌘）保留；Windows/Linux 同时接受 `Ctrl` 作为 `⌘`；方向键/Shift 扩选/类型首字母定位/空格快速查看/Enter 重命名/Delete 或 ⌘⌫ 移入废纸篓等。
+- **自动刷新**：窗口重新获得焦点时刷新当前目录（保留选中与滚动）；无后台常驻文件监听。
+
+### 3.2 本轮补齐与修复（相对初始脚手架）
+
+- 补齐 `public/js/app.js` 启动引导 `initApp()`、工具栏图标注入、全局快捷键、模态键分发、拖拽移动（内容区文件夹/侧边栏/路径栏/标题）、焦点自动刷新。
+- 修复：跨目录复制被错误追加 `copy` 后缀（`uniqueCopyName` 的 `alwaysCopy` 区分 duplicate 与 paste）；标签视图移除标签后不刷新；Windows 回收站清空/永久删除遇文件锁失败（改为逐项删除 + 最多 20 次重试 + 只清理成功项索引）。
+- 视觉修正：标题按 Finder 方式居中于整个窗口；侧边栏图标改苹果蓝；控制中心“Hidden Files”不再换行；Toast 上移避免遮挡路径栏；拖拽源半透明反馈。
+- 安全/稳定性：Windows 打开文件从 `cmd /c start` 改为 `explorer.exe` 避免 shell 注入；清空/删除失败会返回 500 并保留索引。
+
+### 3.3 验证记录
+
+- **Playwright 自动化**：功能断言 **31/31**，扩展断言 **24/24**，共 55 项全部通过。覆盖：新建/行内重命名/复制副本、复制粘贴、剪切粘贴与撤销、拖拽移动、键盘导航/扩选、四视图切换与列视图展开、标签添加/移除与标签视图过滤、隐藏文件、搜索、侧边栏显隐/调宽、设置与主题、Apple 菜单/控制中心、快速查看（文本/图片）、回收站移入/放回/清空及磁盘一致性、窗口最小化/缩放/关闭/恢复。
+- **布局**：1440×900、1280×720、1024×640、860×600 四档无横向溢出，标题与控件无重叠。
+- **静态检查**：ESLint 0 error（仅 9 个未使用变量 warning）；`node --check server.js`、`node --input-type=module --check < public/js/app.js` 通过。
+- **资源实测（Windows，1440×900，demo-folder）**：Node 服务空闲工作集 47.1 MB / 私有 50.6 MB；页面 JS 堆 9.5 MB；DOM 约 1,058 节点；首屏约 1.9 s 就绪；无头 Chromium 进程树约 334 MB。
+- 测试脚本与 Playwright 依赖已清理，不在仓库内；云电脑如需回归，可临时用独立目录安装 Playwright，**不要装进项目根目录**（npm 会沿目录向上查找 `package.json`，曾导致根目录被写入 dependencies）。
+
+---
+
+## 4. 文件地图
+
+| 路径 | 作用 | 规模 |
+| --- | --- | --- |
+| `server.js` | 零依赖 Node HTTP 服务：静态资源、`/api/*`、回收站/标签索引、系统集成 | 约 1,500 行 / 58 KB |
+| `public/index.html` | 应用外壳：桌面、菜单栏、窗口、Dock、根节点 | 4.8 KB |
+| `public/styles.css` | 导入四个 CSS 文件 | 127 B |
+| `public/css/base.css` | 主题变量、菜单栏、控制中心、基础控件 | 504 行 |
+| `public/css/window.css` | 窗口、交通灯、侧边栏、工具栏、路径栏、Dock、响应式 | 622 行 |
+| `public/css/views.css` | 图标/列表/列/画廊视图、Toast、拖拽态 | 743 行 |
+| `public/css/overlays.css` | 弹窗、右键菜单、快速查看、简介、设置、关于 | 648 行 |
+| `public/js/app.js` | 状态机、渲染、事件、快捷键、拖拽、弹层、启动 | 4,044 行 / 168 KB |
+| `public/js/icons.js` | 内联 SVG 图标雪碧图与图标选择 | 497 行 / 40 KB |
+| `public/fonts/inter-var.woff2` | 界面字体（离线） | 48 KB |
+| `demo-folder/` | 体验/截图用示例目录（文档、JSON、4 张 PNG、嵌套工程文件夹、空目录） | 25 个文件 / 35 KB |
+| `README.md` | 功能、架构、API、快捷键、Rust 评估摘要 | 255 行 |
+| `docs/rust-tauri.md` | Rust 适配性、Tauri 迁移代码、环境/依赖/资源估算 | 611 行 |
+| `docs/screenshots/` | 6 张 README 预览图（2x） | 约 5.9 MB |
+| `.workbuddy-ai/memory/` | 工作区日志（项目数据，不要删） | 小 |
+| `STATUS.md` | 本文件 | — |
+
+**尚不存在**：`src-tauri/`、`Cargo.toml`、`Cargo.lock`、任何 `.rs` 文件、`node_modules/`、`package-lock.json`、`.git/`。
+
+---
+
+## 5. 已确定的技术决策
+
+1. **平台**：当前只做 **Windows 10/11 x64**；不再把 macOS 原生作为本轮目标（现有 Web UI 仍可在其他系统浏览器运行）。
+2. **路线**：**Tauri 2 + Rust 后端 + 现有 Web UI**。不采用纯 Rust + GPUI 重写，原因是 Finder 的毛玻璃、圆角、阴影、SVG 图标、输入法/拖拽/弹层用现有 HTML/CSS 已经实现且观感最好，GPUI 重画成本高、降级风险大。
+3. **Arke 的定位**：**只借鉴编写方式与架构，不复制其代码**。
+   - Arke 是 Rust + GPUI 生产级项目（约 1,032 个 `.rs`、24.8 MB 源码、11 个业务 crate + 3 个工具 crate、third_party 补丁 GPUI），许可证 **AGPL-3.0-only**；复制/修改其代码会使衍生作品受 AGPL 约束。保持当前项目 MIT 的前提是 clean-room 重写。
+   - 借鉴点：按职责拆 crate 且依赖单向、平台层 trait + fake、UI/渲染不做 IO、后台任务与取消/撤销、列表 generation/版本号、设计 token/组件规范、严格 lint 与测试。
+   - 不借鉴：GPUI 界面实现、Arke 的 Windows 11 风格布局、Rust 1.100 固定工具链、third_party 补丁。
+4. **保持前端零 npm 依赖**：Tauri 2 开启 `app.withGlobalTauri: true`，前端用 `window.__TAURI__`（`invoke`、窗口 API），不引入 `@tauri-apps/api` 或打包器；开发期 `devUrl` 继续连 `http://127.0.0.1:4173` 热刷新，发布时 `frontendDist: "../public"` 内嵌静态资源。
+5. **回收站**：先沿用应用托管回收站（`FINDER_DATA_DIR/Trash` + 索引），保证“放回原处”和跨平台一致；是否切系统回收站后续再评估。
+6. **真玻璃策略**：默认保留“页面内壁纸 + CSS `backdrop-filter`”（与浏览器观感一致，Win10/11 可用）；增强模式用 `window-vibrancy` 或 `windows` crate 调 DWM Mica/Acrylic。Win11 圆角用 DWM `DWMWA_WINDOW_CORNER_PREFERENCE`，Win10 用 CSS 圆角兜底。
+7. **构建产物位置**：建议把 Cargo 缓存与 `target/` 放 D 盘（或云电脑数据盘），避免 C 盘爆满；不要提交 `target/`。
+
+---
+
+## 6. 下一阶段方案（待执行）
+
+### 6.1 目标结构
+
+```text
+Expl/
+├─ public/                      # 现有 Finder UI，保持为视觉唯一来源
+├─ src-tauri/
+│  ├─ Cargo.toml                # workspace
+│  ├─ tauri.conf.json           # 无边框/透明窗口、withGlobalTauri、frontendDist
+│  ├─ capabilities/default.json
+│  ├─ src/main.rs               # 入口，调用 finder_app::run
+│  └─ crates/
+│     ├─ core/                  # finder-core：条目模型、排序过滤、路径、任务队列、操作日志、搜索
+│     ├─ platform/              # finder-platform：Windows 实现（已知文件夹、磁盘、回收站、Shell、DWM、监听）
+│     └─ app/                   # finder-app：Tauri commands、状态、事件、窗口控制
+├─ server.js                    # 开发期浏览器回退/对照，稳定后退役
+└─ docs/
+```
+
+### 6.2 分阶段任务（带验收标准）
+
+**Phase 0：环境 + 窗口壳验证（先做，0.5–1 天）**
+- [ ] 安装/确认：rustup + stable-msvc、VS C++ 工作负载、WebView2、Tauri CLI 2（见第 7 节）。
+- [ ] 创建 `src-tauri/` 最小工程：`decorations: false`、`transparent: true`、`resizable: true`、`withGlobalTauri: true`、`frontendDist: "../public"`。
+- [ ] 让现有 UI 在 Tauri 窗口内完整显示：字体、SVG、`backdrop-filter`、Dock 放大、暗色主题正常。
+- [ ] 验证 Win11 无边框 + 透明 + 圆角 + 阴影 + 拖动 + 边缘缩放；交通灯接入窗口 API（最小化/最大化/关闭）；工具栏空白 `data-tauri-drag-region`。
+- [ ] 验证可选 Mica/Acrylic 真玻璃；确认默认模式与降级路径。
+- [ ] **验收**：视觉与浏览器版无可见降级，窗口可拖动/缩放/最小化/关闭；记录 Win10/11 差异。
+- [ ] 若窗口壳方案不达标：先退到“系统边框 + 内部壁纸玻璃”，不要直接转 GPUI。
+
+**Phase 1：Rust API 迁移（2–3 天）**
+- [ ] 在 `public/js/app.js` 的 `api()` 处接入传输层适配：检测 `window.__TAURI__` 走 `invoke`，否则走原 `fetch`；其余前端逻辑不动。
+- [ ] 迁移命令：`info`、`list`、`item`、`raw`/asset、`text`、`search`、`mkdir`、`rename`、`duplicate`、`paste`、`move-back`、`trash`(GET/POST)、`restore`、`trash/delete`、`trash/empty`、`tags`(GET/POST)、`tag-files`、`open`、`reveal`。
+- [ ] DTO 字段与现有前端完全一致（`path/parent/name/items/free/total/root`、`isDirectory/isSymlink/isImage/isText/isPdf/isAudio/isVideo/kind/ext/hidden/mtime/size` 等）。
+- [ ] 错误以字符串返回，前端现有 `api()` 错误处理可直接使用；POST 参数注意 Tauri 2 的 camelCase 映射。
+- [ ] **验收**：断开 Node 服务后，Tauri 版所有现有功能仍可用；对照 `demo-folder/` 逐项回归。
+
+**Phase 2：Windows 集成（1.5–2.5 天）**
+- [ ] 系统信息：主目录、桌面/文稿/下载/图片/音乐/视频/程序目录、真实磁盘卷标与容量（可用 `sysinfo`/`windows` crate，替代 PowerShell）。
+- [ ] 打开文件/定位：`explorer.exe`、`/select,`；验证含空格、中文、`&` 的路径。
+- [ ] 剪贴板/拖拽：至少保证应用内拖拽；从资源管理器拖入（Tauri drag-drop 事件）列为增强。
+- [ ] 文件监听：`notify`（ReadDirectoryChangesW）做防抖刷新，替代仅焦点刷新。
+- [ ] 回收站：沿用 `FINDER_DATA_DIR/Trash` 索引与重试逻辑；路径长度 >230 加 `\\?\`。
+- [ ] 可选：Shell 图标/缩略图（保留现有 SVG 图标作为默认，缩略图可用 `image` crate 或 Windows Shell）。
+
+**Phase 3：Arke 风格内核增强（3–5 天，可迭代）**
+- [ ] 后台任务队列：复制/移动/删除支持进度、取消、暂停（先取消/进度，暂停后置）。
+- [ ] 目录列表 generation + 渐进更新；前端图标/列表视图虚拟滚动（超过约 2,000 项启用）。
+- [ ] 操作日志/撤销（复制、移动、删除、重命名）。
+- [ ] 可选 `indexd`：NTFS MFT/USN 文件名索引实现全盘快速搜索；先用 `notify` + SQLite/JSON 做小规模版本。
+- [ ] **验收**：1 万项目录可流畅滚动/切换视图/搜索不冻结 UI。
+
+**Phase 4：打包发布（1–2 天）**
+- [ ] 应用图标（`.ico` 等）、产品名、版本、标识符；NSIS 或 MSI 安装包。
+- [ ] WebView2 安装策略（Win11 自带；Win10 引导安装或离线捆绑）。
+- [ ] 回归：四视图、重命名、拖拽、标签、快速查看、回收站、设置、暗色、窗口控制、安装/卸载。
+- [ ] 可选代码签名；未签名需说明 SmartScreen 提示。
+- [ ] **验收**：干净 Windows 机器可安装、启动、浏览 `demo-folder/`、卸载无残留。
+
+---
+
+## 7. 云电脑需要安装的环境与空间
+
+### 7.1 当前机器已具备 / 缺失
+
+- 已有：Node.js v22.23.4、npm 10.9.9、Git、Windows SDK 10.0.26100、Visual Studio 目录（C++ 工作负载是否完整未验证）。
+- 缺失：`rustup`、`rustc`、`cargo`、Tauri CLI。
+- 注意：云电脑可能是全新环境，按下面清单从头检查。
+
+### 7.2 安装清单
+
+1. **rustup + Rust stable MSVC 工具链**（不需要 Arke 的 1.100/GPUI）：
+   ```powershell
+   # 安装 rustup 后
+   rustup default stable
+   rustup target add x86_64-pc-windows-msvc
+   rustup component add rustfmt clippy
+   ```
+2. **Visual Studio Build Tools**（若未装 C++ 工作负载）：勾选“使用 C++ 的桌面开发”，包含 MSVC v143+ 与 Windows 10/11 SDK；在 **x64 Native Tools Command Prompt** 中确认 `where cl`、`where link`。
+3. **WebView2 Runtime**：Win11 自带；Win10 安装 Evergreen Bootstrapper。检查注册表项 `HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}` 的 `pv` 是否非空。
+4. **Tauri CLI 2**：
+   ```powershell
+   cargo install tauri-cli --version "^2"
+   cargo tauri --version
+   ```
+5. **可选**：VS Code + rust-analyzer；离线打包预装 NSIS 3 / WiX 3.14；代码签名证书（发布时）。
+
+### 7.3 验证命令
+
+```powershell
+node -v
+npm -v
+rustc -V
+cargo -V
+rustup show
+cargo tauri --version
+# x64 Native Tools Command Prompt
+where cl
+where link
+```
+
+### 7.4 磁盘空间
+
+| 项目 | 估算 |
+| --- | --- |
+| Rust 工具链（stable MSVC + 组件） | 1.5–2.5 GB |
+| VS Build Tools C++ 工作负载 + Windows SDK（若缺） | 4–8 GB；已装则 0 |
+| Tauri CLI + Cargo 注册表/源码缓存 | 0.8–1.5 GB |
+| `src-tauri/target/`（debug + release，会增长） | 2–6 GB，可 `cargo clean` |
+| NSIS/WiX 打包缓存 | 0.1–0.3 GB |
+| **合计预留** | **MSVC 已完整约 6–10 GB；需补装 C++ 工作负载约 12–18 GB** |
+
+建议云电脑至少留 **20 GB** 可用；把 `CARGO_HOME`、`CARGO_TARGET_DIR` 指到数据盘可减轻系统盘压力。当前项目本身仅约 **6.4 MB**（其中截图 5.9 MB）。
+
+### 7.5 运行时资源目标（估算，落地后需实测）
+
+- Rust 后端常驻 5–15 MB；WebView2 空闲 60–120 MB；整体约 70–140 MB（当前 Node + 浏览器约 300–450 MB）。
+- 安装包 3–10 MB；安装后约 15–30 MB；冷启动约 0.4–1.2 s。
+
+---
+
+## 8. 云电脑开工步骤（建议顺序）
+
+1. 复制整个 `Expl/` 文件夹到云电脑（含 `public/`、`server.js`、`demo-folder/`、`docs/`、`README.md`、`STATUS.md`、`.workbuddy-ai/`）；**不需要** `node_modules`。
+2. 先跑 `npm start`，打开 `http://127.0.0.1:4173`，进入 `demo-folder/` 确认现有版本正常；可再跑 `npm run start:noopen` 验证 API。
+3. 安装第 7 节环境；逐条执行验证命令。
+4. 建议先 `git init && git add -A && git commit -m "web version baseline"`，后续 Tauri 改动可回滚（当前目录没有 Git）。
+5. 按 Phase 0 开始：只搭 Tauri 最小壳加载现有 `public/`，先验收玻璃/圆角/无边框/拖拽/交通灯，再进入 API 迁移。
+6. 给协作者/AI 的约束：
+   - **不要重写现有 UI**，`public/` 是视觉唯一来源；先适配传输层。
+   - **不要复制 Arke 代码**；只借鉴架构；项目保持 MIT。
+   - **不要给根 `package.json` 随意加依赖**；Tauri 用 `withGlobalTauri` 保持前端零 npm 依赖。
+   - 改动 Rust 后先 `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`。
+   - 不要把 `target/`、`node_modules/`、`src-tauri/target/` 提交进仓库。
+
+---
+
+## 9. 已知限制与风险
+
+- 现有 Web 版：应用内回收站不是 Windows 回收站；无后台文件监听；图标/列表未虚拟滚动（>5,000 项变慢）；搜索上限 200 条 / 3.5 秒 / 9,000 项 / 深度 9；单窗口；Quick Look 依赖浏览器解码（HEIC/RAW 可能不支持）；界面英文、Windows 上提示仍显示 ⌘ 但支持 Ctrl。
+- Tauri 迁移风险：无边框透明窗口在 Win10/11 表现不同（圆角/阴影/缩放）；`backdrop-filter` 在 WebView2 正常，但真 Mica/Acrylic 需额外 DWM 调用并测试性能；WebView2 版本/显卡差异；`assetProtocol` 权限范围；从资源管理器拖入与系统右键菜单成本较高；Windows 文件锁导致删除失败需重试。
+- 许可证：Arke 为 AGPL-3.0-only；任何代码级复用都需重新评估许可证与 NOTICE，不能把 Arke 代码直接放进 MIT 项目。
+
+---
+
+## 10. 参考与代理
+
+- Arke 仓库：<https://github.com/Koimsurai/Arke>（Rust + GPUI，AGPL-3.0-only，v0.14.0，Windows 10/11 + Linux 预览，macOS 无时间表；README 称约 1.0 才开放 PR）。
+- Arke 架构文档：`docs/architecture.md`；设计规范：`docs/design.md`；贡献指南：`CONTRIBUTING.md`。
+- GitHub 加速代理（拉取 Arke 或其他仓库时使用，按顺序尝试）：
+  1. `https://gh-proxy.com/` + 原始 URL，例如 `https://gh-proxy.com/https://raw.githubusercontent.com/Koimsurai/Arke/main/README.zh-CN.md`
+  2. `https://gh.07150721.xyz/` + 原始 URL
+  3. `https://cfgh.ikgy.top/` + 原始 URL
+  4. 代理都不可用时回退直连 `https://github.com`
+- 本机此前调研已用 `gh-proxy.com` 成功拉取 Arke 的 README、`docs/architecture.md`、`docs/design.md`、`Cargo.toml`、`rust-toolchain.toml` 与仓库树（无需在云电脑重新拉取，除非要读 Arke 源码）。
+- 本机用户级长期记忆 `MEMORY.md` 已记录上述代理；换到云电脑后以本文档为准。
+
+---
+
+## 11. 待办总览
+
+- [x] Web 版功能实现与缺陷修复
+- [x] 自动化回归（55 项）与响应式检查
+- [x] README、Rust/Tauri 评估文档、预览截图、demo 目录
+- [x] Arke 调研与路线决策（Windows-only，Tauri 2 + 现有 UI，借鉴架构不复制代码）
+- [x] 长期记忆写入代理
+- [ ] **云电脑：安装 Rust/MSVC/WebView2/Tauri CLI 并验证**
+- [ ] **Phase 0：Tauri 壳 + 玻璃/圆角/无边框窗口验证**
+- [ ] Phase 1：Rust API 迁移
+- [ ] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）
+- [ ] Phase 3：后台任务队列、虚拟滚动、可选索引
+- [ ] Phase 4：打包安装与回归
