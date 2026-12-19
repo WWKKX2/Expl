@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import {
-  injectSprite, glyph, appIcon, fileIcon, iconIdForItem, fallbackSvg, appleLogo, calendarIcon, DOCK_APPS,
+  injectSprite, glyph, appIcon, fileIcon, iconIdForItem, fallbackSvg, appleLogo, calendarIcon, DOCK_APPS, setRawUrlResolver,
 } from './icons.js';
 
 /* ------------------------------------------------------------------ */
@@ -270,6 +270,19 @@ const tauriWindow = (() => {
   } catch { return null; }
 })();
 
+/* 桌面壳内核桥：存在时 api() 改走 Rust 命令（finder-app 的 api_*），rawUrl() 改走 asset 协议 */
+const tauriCore = (() => {
+  try {
+    const t = window.__TAURI__;
+    return t && t.core && typeof t.core.invoke === 'function' ? t.core : null;
+  } catch { return null; }
+})();
+const tauriConvertFileSrc = (() => {
+  try {
+    return tauriCore && typeof tauriCore.convertFileSrc === 'function' ? tauriCore.convertFileSrc : null;
+  } catch { return null; }
+})();
+
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -299,6 +312,7 @@ function setTheme(theme) {
 /* ------------------------------------------------------------------ */
 
 async function api(path, { method = 'GET', body, signal } = {}) {
+  if (tauriCore) return tauriApi(path, method, body);
   const opts = { method, headers: { 'X-Finder-Client': '1' }, signal };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
@@ -322,6 +336,57 @@ async function api(path, { method = 'GET', body, signal } = {}) {
     throw err;
   }
   return data;
+}
+
+/* 桌面壳传输层：把 /api/* 路由映射到 Rust 命令（JS 侧 camelCase 实参 ↔ Rust 侧 snake_case 形参） */
+async function tauriApi(path, method, body) {
+  const u = new URL(path, 'http://finder.local');
+  const q = u.searchParams;
+  const b = body || {};
+  const call = (cmd, args) => tauriCore.invoke(cmd, args);
+  try {
+    if (method === 'GET') {
+      switch (u.pathname) {
+        case '/api/info': return await call('api_info', { refresh: q.get('refresh') === '1' });
+        case '/api/list': return await call('api_list', { path: q.get('path') || '' });
+        case '/api/item': return await call('api_item', { path: q.get('path') || '', size: q.get('size') === '1' });
+        case '/api/text': {
+          const m = Number(q.get('max'));
+          return await call('api_text', { path: q.get('path') || '', max: Number.isFinite(m) && m > 0 ? m : null });
+        }
+        case '/api/search': return await call('api_search', { path: q.get('path') || '', q: q.get('q') || '', hidden: q.get('hidden') === '1' });
+        case '/api/tags': return await call('api_tags');
+        case '/api/tag-files': return await call('api_tag_files', { tag: q.get('tag') || '' });
+        case '/api/trash': return await call('api_trash_list');
+        default: break;
+      }
+    } else if (method === 'POST') {
+      switch (u.pathname) {
+        case '/api/open': return await call('api_open', { path: b.path });
+        case '/api/reveal': return await call('api_reveal', { path: b.path });
+        case '/api/mkdir': return await call('api_mkdir', { parent: b.parent ?? '', name: b.name ?? null });
+        case '/api/rename': return await call('api_rename', { path: b.path, newName: b.newName });
+        case '/api/duplicate': return await call('api_duplicate', { paths: b.paths || [b.path] });
+        case '/api/trash': return await call('api_trash', { paths: b.paths || (b.path ? [b.path] : []) });
+        case '/api/restore': return await call('api_restore', { ids: b.ids || [] });
+        case '/api/trash/delete': return await call('api_trash_delete', { ids: b.ids || [] });
+        case '/api/trash/empty': return await call('api_trash_empty');
+        case '/api/move-back': return await call('api_move_back', { pairs: b.pairs || [] });
+        case '/api/paste': return await call('api_paste', { sources: b.sources || [], destDir: b.destDir ?? '', mode: b.mode === 'cut' ? 'cut' : 'copy' });
+        case '/api/tags': return await call('api_set_tags', { paths: b.paths || (b.path ? [b.path] : []), tag: b.tag, add: b.add !== false });
+        default: break;
+      }
+    }
+  } catch (e) {
+    // Tauri 2 中命令返回 Err(String) 时 invoke 以该字符串 reject（即 CoreError.message）
+    const msg = typeof e === 'string' ? e : (e && e.message) || 'The operation couldn’t be completed.';
+    const err = new Error(msg);
+    err.status = 0;
+    throw err;
+  }
+  const err = new Error('Unknown API endpoint.');
+  err.status = 404;
+  throw err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -792,8 +857,12 @@ function bounceDock(appId) {
 /* ------------------------------------------------------------------ */
 
 function rawUrl(item) {
+  /* 桌面壳：本地文件走 Tauri asset 协议（tauri.conf.json → app.security.assetProtocol） */
+  if (tauriConvertFileSrc) return tauriConvertFileSrc(item.path);
   return `/api/raw?path=${encodeURIComponent(item.path)}&v=${Math.floor(item.mtime || 0)}`;
 }
+/* icons.js 里的缩略图 <img> 与这里共用同一 URL 解析器（桌面壳下为 asset://localhost/…） */
+setRawUrlResolver(rawUrl);
 
 function replaceBrokenThumb(img) {
   const wrap = img.closest('.thumb-wrap');
@@ -3295,7 +3364,7 @@ function openAbout() {
     <h2>Finder</h2>
     <div class="about-sub">Version 1.0 — macOS-style file manager</div>
     <dl class="about-specs">
-      <div class="as-row"><dt>Runtime</dt><dd>${esc(`Node.js ${info.node || ''}`)}</dd></div>
+      <div class="as-row"><dt>Runtime</dt><dd>${esc(info.runtime || `Node.js ${info.node || ''}`.trim())}</dd></div>
       <div class="as-row"><dt>System</dt><dd>${esc(os)}</dd></div>
       <div class="as-row"><dt>Display</dt><dd>${esc(`${window.screen.width} × ${window.screen.height}`)} · ${window.devicePixelRatio || 1}x</dd></div>
       <div class="as-row"><dt>Home</dt><dd>${esc(info.home || '')}</dd></div>
@@ -4060,4 +4129,7 @@ async function initApp() {
 }
 
 initApp();
+
+/* 桌面壳调试桥：仅暴露传输层与视图辅助函数，供集成自测 / 排障在控制台直接调用（不参与任何业务流程） */
+try { window.__finder = { api, rawUrl, state }; } catch { /* ignore */ }
 

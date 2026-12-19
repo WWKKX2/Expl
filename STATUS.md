@@ -1,10 +1,40 @@
 # 项目状态与交接文档（STATUS）
 
-> 更新时间：2026-12-19 08:10 GMT+8
-> 当前阶段：**Web 版（Node.js + 原生前端）已完成并验证；Windows 原生版（Tauri 2 + Rust）尚未开工，处于 Phase 0 之前。**
+> 更新时间：2026-12-19 11:00 GMT+8
+> 当前阶段：**Phase 0 ✅（Tauri 2 窗口壳）与 Phase 1 ✅（Rust API 迁移）已在云主机（Linux，Ubuntu 22.04 / Xvfb）实测通过；生产模式二进制内嵌 `public/`，不再依赖 Node server。下一步 Phase 2（Windows 集成），Windows 专属项待 Windows 真机复验。**
+> 详细报告：`docs/phase0-report.md`、`docs/phase1-report.md`（含实测截图 `docs/screenshots/phase1-*.png`）。
 > 本文档用于把项目迁移到云电脑继续构建与开发，内容自包含；代码事实以当前工作区为准。
 
 ---
+
+## 0. 进度快照（2026-12-19 11:00）
+
+| 阶段 | 状态 | 说明 |
+| --- | --- | --- |
+| Phase 0 窗口壳 | ✅ Linux 实测（Windows 真机待验） | 无边框/透明窗口、拖动、双击最大化、绿钮最大化/还原、黄钮最小化、红钮关闭、最小尺寸 860x560；见 `docs/phase0-report.md` |
+| Phase 1 Rust API 迁移 | ✅ Linux 实测（Windows 真机待验） | `server.js` 全部 `/api/*` → 20 个 Tauri 命令 + `asset://` 协议；`public/js/app.js` 的 `api()` 在桌面壳下走 `invoke`、Node 版走原 `fetch`；见 `docs/phase1-report.md` |
+| Phase 2 Windows 集成 | ⏳ 未开始 | 需 Windows 真机（MSVC / WebView2 / DWM / 卷信息 / `explorer.exe` 定位 / `notify` 监听） |
+| Phase 3 内核增强 / Phase 4 打包 | ⏳ 未开始 | 见 §6.2 |
+
+**现在怎么构建 / 运行（云主机）**
+
+```bash
+bash scripts/cloud-setup.sh                       # 云主机重启后先跑（系统层会回滚），幂等
+export PATH="$HOME/.cargo/bin:$PATH"; export CARGO_BUILD_JOBS=2
+cd src-tauri
+cargo test -p finder-core -p finder-platform      # 16 + 2 单测
+cargo build                                       # dev 模式：加载 devUrl http://127.0.0.1:4173（需另起 node server.js）
+cargo tauri build --debug --no-bundle             # 生产模式：内嵌 ../public，产物 target/debug/expl，增量约 1 分钟
+DISPLAY=:99.0 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./target/debug/expl &
+```
+
+**当前结构要点（与下文 §3–§6 的旧描述冲突时，以这里为准）**
+
+- `src-tauri/` 已存在：workspace（`crates/core` finder-core、`crates/platform` finder-platform、`crates/app` finder-app + 根包 `expl`），`tauri = { features = ["protocol-asset"] }`，`tauri.conf.json → app.security.assetProtocol = { enable: true, scope: ["**"] }`。
+- 数据目录：`FINDER_DATA_DIR` 优先，否则 `~/.macfinder`（`tags.json` / `trash.json` / `Trash/`），Node 版与 Rust 版共用同一格式。
+- 前端传输层：`app.js` 的 `tauriCore = window.__TAURI__?.core`；`api()` → `tauriApi()` 路由表 → `invoke('api_*')`；`rawUrl()` → `convertFileSrc()`；`icons.js::fileIcon()` 通过 `setRawUrlResolver(rawUrl)` 共用解析器；末尾有调试桥 `window.__finder = { api, rawUrl, state }`。
+- 本目录现为 Git 仓库（`core.filemode=false`），提交历史：`3bd7e15`（Web 基线）→ `392cf3d`（环境检查）→ `5054de1`（Phase 0）→ Phase 1（见 `git log`）。
+- 已知限制：Windows 运行时未验证；云主机缺 GStreamer 解码插件，MP4 快速查看显示 “This video can’t be played.”（环境问题，非代码）。
 
 ## 1. 一句话现状
 
@@ -125,21 +155,21 @@ Expl/
 
 ### 6.2 分阶段任务（带验收标准）
 
-**Phase 0：环境 + 窗口壳验证（先做，0.5–1 天）**
-- [ ] 安装/确认：rustup + stable-msvc、VS C++ 工作负载、WebView2、Tauri CLI 2（见第 7 节）。
-- [ ] 创建 `src-tauri/` 最小工程：`decorations: false`、`transparent: true`、`resizable: true`、`withGlobalTauri: true`、`frontendDist: "../public"`。
-- [ ] 让现有 UI 在 Tauri 窗口内完整显示：字体、SVG、`backdrop-filter`、Dock 放大、暗色主题正常。
-- [ ] 验证 Win11 无边框 + 透明 + 圆角 + 阴影 + 拖动 + 边缘缩放；交通灯接入窗口 API（最小化/最大化/关闭）；工具栏空白 `data-tauri-drag-region`。
+**Phase 0：环境 + 窗口壳验证（先做，0.5–1 天）** — ✅ 2026-12-19 云主机 Linux 实测（Windows 真机项：Mica/圆角/WebView2 待复验）
+- [ ] 安装/确认：rustup + stable-msvc、VS C++ 工作负载、WebView2、Tauri CLI 2（见第 7 节）。〔Linux 侧 rustup/cargo 1.100.1/tauri-cli 2.13.1 已装；**Windows 侧待做**〕
+- [x] 创建 `src-tauri/` 最小工程：`decorations: false`、`transparent: true`、`resizable: true`、`withGlobalTauri: true`、`frontendDist: "../public"`。
+- [x] 让现有 UI 在 Tauri 窗口内完整显示：字体、SVG、`backdrop-filter`、Dock 放大、暗色主题正常。〔Linux/Xvfb 浅色主题实测；暗色/Dock 放大未逐项复测〕
+- [ ] 验证 Win11 无边框 + 透明 + 圆角 + 阴影 + 拖动 + 边缘缩放；交通灯接入窗口 API（最小化/最大化/关闭）；工具栏空白 `data-tauri-drag-region`。〔Linux 等价项已验证（§Phase0 报告）；**Win11 圆角/阴影/DWM 待真机**〕
 - [ ] 验证可选 Mica/Acrylic 真玻璃；确认默认模式与降级路径。
-- [ ] **验收**：视觉与浏览器版无可见降级，窗口可拖动/缩放/最小化/关闭；记录 Win10/11 差异。
-- [ ] 若窗口壳方案不达标：先退到“系统边框 + 内部壁纸玻璃”，不要直接转 GPUI。
+- [x] **验收（Linux 云主机）**：视觉与浏览器版无可见降级，窗口可拖动/缩放/最小化/关闭。（Win10/11 差异记录待真机）
+- [x] 若窗口壳方案不达标：先退到“系统边框 + 内部壁纸玻璃”，不要直接转 GPUI。〔方案已达标，未启用退路〕
 
-**Phase 1：Rust API 迁移（2–3 天）**
-- [ ] 在 `public/js/app.js` 的 `api()` 处接入传输层适配：检测 `window.__TAURI__` 走 `invoke`，否则走原 `fetch`；其余前端逻辑不动。
-- [ ] 迁移命令：`info`、`list`、`item`、`raw`/asset、`text`、`search`、`mkdir`、`rename`、`duplicate`、`paste`、`move-back`、`trash`(GET/POST)、`restore`、`trash/delete`、`trash/empty`、`tags`(GET/POST)、`tag-files`、`open`、`reveal`。
-- [ ] DTO 字段与现有前端完全一致（`path/parent/name/items/free/total/root`、`isDirectory/isSymlink/isImage/isText/isPdf/isAudio/isVideo/kind/ext/hidden/mtime/size` 等）。
-- [ ] 错误以字符串返回，前端现有 `api()` 错误处理可直接使用；POST 参数注意 Tauri 2 的 camelCase 映射。
-- [ ] **验收**：断开 Node 服务后，Tauri 版所有现有功能仍可用；对照 `demo-folder/` 逐项回归。
+**Phase 1：Rust API 迁移（2–3 天）** — ✅ 2026-12-19 云主机 Linux 实测（探针 47/47 + UI 交互；Windows 运行时待真机复验）
+- [x] 在 `public/js/app.js` 的 `api()` 处接入传输层适配：检测 `window.__TAURI__` 走 `invoke`，否则走原 `fetch`；其余前端逻辑不动。
+- [x] 迁移命令：`info`、`list`、`item`、`raw`/asset、`text`、`search`、`mkdir`、`rename`、`duplicate`、`paste`、`move-back`、`trash`(GET/POST)、`restore`、`trash/delete`、`trash/empty`、`tags`(GET/POST)、`tag-files`、`open`、`reveal`。
+- [x] DTO 字段与现有前端完全一致（`path/parent/name/items/free/total/root`、`isDirectory/isSymlink/isImage/isText/isPdf/isAudio/isVideo/kind/ext/hidden/mtime/size` 等）。
+- [x] 错误以字符串返回，前端现有 `api()` 错误处理可直接使用；POST 参数注意 Tauri 2 的 camelCase 映射。
+- [x] **验收（Linux 云主机）**：不启动 Node 服务，生产模式二进制内嵌 `public/` 实测——集成探针 47/47（20 个路由全部命令 + 错误映射 + asset 协议）+ 真实 UI 交互（列表/缩略图/图片·文本·PDF 快速查看/搜索/标签视图/废纸篓/放回/关于）；夹具为 `/tmp/expl-p1-home`（等价 demo-folder），未逐项回归 `demo-folder/` 本身；视频预览受云主机缺 GStreamer 解码插件限制。Windows 运行时待真机复验。
 
 **Phase 2：Windows 集成（1.5–2.5 天）**
 - [ ] 系统信息：主目录、桌面/文稿/下载/图片/音乐/视频/程序目录、真实磁盘卷标与容量（可用 `sysinfo`/`windows` crate，替代 PowerShell）。
@@ -271,8 +301,8 @@ where link
 - [x] Arke 调研与路线决策（Windows-only，Tauri 2 + 现有 UI，借鉴架构不复制代码）
 - [x] 长期记忆写入代理
 - [ ] **云电脑：安装 Rust/MSVC/WebView2/Tauri CLI 并验证**
-- [ ] **Phase 0：Tauri 壳 + 玻璃/圆角/无边框窗口验证**
-- [ ] Phase 1：Rust API 迁移
+- [x] **Phase 0：Tauri 壳 + 玻璃/圆角/无边框窗口验证**（Linux 云主机通过；Windows 真机项待验）
+- [x] Phase 1：Rust API 迁移（Linux 云主机通过；Windows 运行时待真机复验）
 - [ ] Phase 2：Windows 集成（磁盘、监听、打开/定位、拖拽）
 - [ ] Phase 3：后台任务队列、虚拟滚动、可选索引
 - [ ] Phase 4：打包安装与回归

@@ -447,11 +447,17 @@ export function iconIdForItem(item) {
   return CATEGORY_ICON[item.category] || 'i-file-generic';
 }
 
+/* 缩略图 URL 解析器：默认拼 /api/raw（Node 服务）；桌面壳下 app.js 用 setRawUrlResolver 换成 Tauri asset 协议 */
+let rawUrlResolver = (item) => `/api/raw?path=${encodeURIComponent(item.path)}&v=${Math.floor(item.mtime || 0)}`;
+export function setRawUrlResolver(fn) {
+  if (typeof fn === 'function') rawUrlResolver = fn;
+}
+
 export function fileIcon(item, { size = 64, cls = '', thumb = false } = {}) {
   if (thumb && item && item.isImage) {
     const fallback = iconIdForItem(item);
     return `<span class="thumb-wrap ${cls}" data-fallback-icon="${fallback}">` +
-      `<img class="thumb-img" src="/api/raw?path=${encodeURIComponent(item.path)}&v=${Math.floor(item.mtime || 0)}" alt="" draggable="false" loading="lazy" decoding="async">` +
+      `<img class="thumb-img" src="${rawUrlResolver(item)}" alt="" draggable="false" loading="lazy" decoding="async">` +
       `</span>`;
   }
   return `<svg class="file-icon ${cls}" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true"><use href="#${iconIdForItem(item)}"/></svg>`;
